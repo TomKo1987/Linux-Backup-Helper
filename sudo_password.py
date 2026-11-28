@@ -11,7 +11,7 @@ def _note_warning() -> str: return tr("⚠  Third attempt!<br>Your password may 
 
 
 class SudoPasswordDialog(_StandardKeysMixin, QDialog):
-    sudo_password_entered = pyqtSignal(object)
+    sudo_password_entered = pyqtSignal(object, arguments=[])
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)

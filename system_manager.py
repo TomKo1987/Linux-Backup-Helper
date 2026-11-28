@@ -301,8 +301,8 @@ class SystemManagerDialog(_StandardKeysMixin, QDialog):
     DIALOG_SIZE = (1875, 1000)
     BUTTON_SIZE = (160, 50)
     RIGHT_W = 370
-    cancelRequested = pyqtSignal()
-    inputProvided   = pyqtSignal(str)
+    cancelRequested = pyqtSignal(arguments=[])
+    inputProvided   = pyqtSignal(str, arguments=[])
 
     def __init__(self, parent=None) -> None:
         super().__init__(parent)
@@ -600,13 +600,13 @@ class SystemManagerDialog(_StandardKeysMixin, QDialog):
 
 
 class SystemManagerThread(QThread):
-    thread_started    = pyqtSignal()
-    outputReceived    = pyqtSignal(str, str)
-    taskStatusChanged = pyqtSignal(str, str)
-    taskListReady     = pyqtSignal(list)
-    passwordFailed    = pyqtSignal()
-    passwordSuccess   = pyqtSignal()
-    inputRequested    = pyqtSignal(str)
+    thread_started    = pyqtSignal(arguments=[])
+    outputReceived    = pyqtSignal(str, str, arguments=[])
+    taskStatusChanged = pyqtSignal(str, str, arguments=[])
+    taskListReady     = pyqtSignal(list, arguments=[])
+    passwordFailed    = pyqtSignal(arguments=[])
+    passwordSuccess   = pyqtSignal(arguments=[])
+    inputRequested    = pyqtSignal(str, arguments=[])
 
     def __init__(self, sudo_password, distro: LinuxDistroHelper | None = None) -> None:
         super().__init__()

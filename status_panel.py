@@ -1,3 +1,4 @@
+from typing import Any, cast
 from PyQt6.QtWidgets import QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from state import S, logger
@@ -6,8 +7,8 @@ from ui_utils import footer_bar_style
 
 
 class StatusPanel(QWidget):
-    def __init__(self, parent=None) -> None:
-        super().__init__(parent)
+    def __init__(self, parent: Any = None) -> None:
+        super().__init__(cast(QWidget, parent))
         self._build()
 
     def _build(self) -> None:

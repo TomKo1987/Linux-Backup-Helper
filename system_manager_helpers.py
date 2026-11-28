@@ -512,8 +512,8 @@ def _detect_effective_aur_helper(distro: LinuxDistroHelper) -> tuple[str, bool]:
 
 
 class PackageVerifierThread(QThread):
-    progress = pyqtSignal(int, int)
-    result = pyqtSignal(list, list)
+    progress = pyqtSignal(int, int, arguments=[])
+    result = pyqtSignal(list, list, arguments=[])
 
     def __init__(self, packages, pkg_type, distro_family):
         super().__init__()

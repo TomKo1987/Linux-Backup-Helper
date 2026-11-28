@@ -631,7 +631,7 @@ class _LogWidget(QWidget):
     _PAGE    = 500
     _LOG_MAX = 150_000
     _NATURAL_SORT_RE = re.compile(r"([0-9]+)")
-    _sorted_ready = pyqtSignal(object, object)
+    _sorted_ready = pyqtSignal(object, object, arguments=[])
 
     def __init__(self, color: str) -> None:
         super().__init__()

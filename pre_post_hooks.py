@@ -1,6 +1,7 @@
 import shlex
 import threading
 
+from typing import Any, cast
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
     QAbstractItemView, QDialog, QHBoxLayout, QInputDialog,
@@ -63,8 +64,8 @@ def run_hooks(hooks: list[str], *, abort_on_error: bool = True, label: str = "",
 
 
 class _HookList(QWidget):
-    def __init__(self, title: str, hooks: list[str], parent=None) -> None:
-        super().__init__(parent)
+    def __init__(self, title: str, hooks: list[str], parent: Any = None) -> None:
+        super().__init__(cast(QWidget, parent))
         self._hooks = list(hooks)
         t = current_theme()
         lay = QVBoxLayout(self)

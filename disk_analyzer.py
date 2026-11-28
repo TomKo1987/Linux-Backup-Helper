@@ -104,8 +104,8 @@ def _get_disk_info(path: Path) -> dict:
 
 
 class _ScanWorker(QThread):
-    progress = pyqtSignal(str)
-    finished = pyqtSignal(list, float, int)
+    progress = pyqtSignal(str, arguments=[])
+    finished = pyqtSignal(list, float, int, arguments=[])
 
     def __init__(self, root: Path, cancel: threading.Event) -> None:
         super().__init__()

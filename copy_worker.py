@@ -846,12 +846,12 @@ class _ConfirmRequest:
 
 
 class CopyWorker(QThread):
-    batch_update = pyqtSignal(object, object, object, object)
-    finished_work = pyqtSignal(int, int, int, int, bool)
-    entry_status = pyqtSignal(str, int, int, int, int)
-    prepared = pyqtSignal(object, object)
-    confirm_delete = pyqtSignal(str, list, object)
-    space_warnings = pyqtSignal(list)
+    batch_update = pyqtSignal(object, object, object, object, arguments=[])
+    finished_work = pyqtSignal(int, int, int, int, bool, arguments=[])
+    entry_status = pyqtSignal(str, int, int, int, int, arguments=[])
+    prepared = pyqtSignal(object, object, arguments=[])
+    confirm_delete = pyqtSignal(str, list, object, arguments=[])
+    space_warnings = pyqtSignal(list, arguments=[])
     _RSYNC_PROGRESS_RE = re.compile(
         r"^\s*([\d,.\u202f\u00a0 ]+?)\s+(\d+)%\s+([\d.,]+\w+/s)\s+([\d:]+)"
     )

@@ -1,5 +1,6 @@
 import os
 
+from typing import Any
 from PyQt6.QtCore import QEvent, QObject, QPoint, QPointF, Qt
 from PyQt6.QtGui import QColor, QFont, QFontMetrics, QShowEvent
 from PyQt6.QtWidgets import (
@@ -16,11 +17,11 @@ from ui_utils import block_set, browse_field, color_style, fit_button_width, hdr
 
 
 class _HintResizer(QObject):
-    def __init__(self, watched, hint_label):
+    def __init__(self, watched: Any, hint_label):
         super().__init__(watched)
         self._hint = hint_label
 
-    def eventFilter(self, a0: QObject | None, a1: QEvent | None) -> bool:
+    def eventFilter(self, a0, a1) -> bool:
         if a1 is not None and a1.type() == QEvent.Type.Resize and isinstance(a0, QWidget):
             self._hint.setGeometry(a0.rect())
         return False
@@ -478,7 +479,7 @@ class EntryDialog(QDialog):
         self._src_hint.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
         self._src_hint.setWordWrap(True)
 
-        self._hint_resizer = _HintResizer(self._src_list, self._src_hint)
+        self._hint_resizer: Any = _HintResizer(self._src_list, self._src_hint)
         self._src_list.installEventFilter(self._hint_resizer)
         self._populate_lists()
 

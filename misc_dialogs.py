@@ -76,7 +76,7 @@ class LogViewer(_TextViewDialog):
             self._load()
 
 class SysInfoDialog(_TextViewDialog):
-    done_sig = pyqtSignal(str)
+    done_sig = pyqtSignal(str, arguments=[])
 
     def __init__(self, parent):
         super().__init__(parent, tr("System Information"), (1400, 875), font_size=font_sz(2))
@@ -229,7 +229,7 @@ class NotesDialog(_StandardKeysMixin, QDialog):
 
 
 class _ThemeDialog(_StandardKeysMixin, QDialog):
-    changed = pyqtSignal(int)
+    changed = pyqtSignal(int, arguments=[])
 
     def __init__(self, parent) -> None:
         super().__init__(parent)

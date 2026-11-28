@@ -1,3 +1,4 @@
+from typing import Any, cast
 from PyQt6.QtCore import Qt, QThread, pyqtSignal
 from PyQt6.QtWidgets import (
     QHBoxLayout, QLabel, QListWidget, QListWidgetItem, QMessageBox, QPushButton, QVBoxLayout, QWidget
@@ -47,7 +48,7 @@ def _get_package_diff(helper: "LinuxDistroHelper") -> tuple[list[str], list[str]
 
 
 class _PackageDiffWorker(QThread):
-    done = pyqtSignal(tuple)
+    done = pyqtSignal(tuple, arguments=[])
 
     def __init__(self, helper: "LinuxDistroHelper", parent=None) -> None:
         super().__init__(parent)
@@ -59,8 +60,8 @@ class _PackageDiffWorker(QThread):
 
 
 class _PackageDiffTab(QWidget):
-    def __init__(self, helper: "LinuxDistroHelper", parent=None) -> None:
-        super().__init__(parent)
+    def __init__(self, helper: "LinuxDistroHelper", parent: Any = None) -> None:
+        super().__init__(cast(QWidget, parent))
         self._helper = helper
         self._worker: _PackageDiffWorker | None = None
         self._aur_names: set[str] = set()

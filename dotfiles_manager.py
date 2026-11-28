@@ -150,8 +150,8 @@ def _needs_root(files: list[dict]) -> bool:
 
 
 class _DeployWorker(QThread):
-    progress = pyqtSignal(str, bool)
-    finished = pyqtSignal(int, int)
+    progress = pyqtSignal(str, bool, arguments=[])
+    finished = pyqtSignal(int, int, arguments=[])
 
     def __init__(self, files: list[dict], backup: bool) -> None:
         super().__init__()

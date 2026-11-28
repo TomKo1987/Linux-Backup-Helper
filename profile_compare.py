@@ -1,3 +1,4 @@
+from typing import Any, cast
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import (
@@ -41,8 +42,8 @@ def _entry_label(e: dict) -> str:
 class _DiffListWidget(QWidget):
 
     def __init__(self, name_a: str, name_b: str, only_a: list[str], only_b: list[str],
-                 in_both: list[str] | None = None, parent=None) -> None:
-        super().__init__(parent)
+                 in_both: list[str] | None = None, parent: Any = None) -> None:
+        super().__init__(cast(QWidget, parent))
         t   = current_theme()
         lay = QVBoxLayout(self)
         lay.setContentsMargins(8, 8, 8, 8)

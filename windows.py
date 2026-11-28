@@ -24,7 +24,7 @@ _COLS_NARROW, _COLS_WIDE = 2, 4
 class _BaseCheckboxWindow(_StandardKeysMixin, QDialog):
     _window_title: str = ""
     _cols_key:     str = "backup_window_columns"
-    changed = pyqtSignal()
+    changed = pyqtSignal(arguments=[])
 
     def __init__(self, parent) -> None:
         super().__init__(parent)

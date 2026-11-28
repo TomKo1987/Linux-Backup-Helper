@@ -80,8 +80,8 @@ def _age(mtime: float) -> str:
 
 
 class _CheckWorker(QThread):
-    result_ready = pyqtSignal(dict)
-    all_done     = pyqtSignal()
+    result_ready = pyqtSignal(dict, arguments=[])
+    all_done     = pyqtSignal(arguments=[])
 
     def __init__(self, entries: list[dict]) -> None:
         super().__init__()

@@ -2,6 +2,7 @@ import os
 import threading
 from pathlib import Path
 
+from typing import Any, cast
 from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal, QSortFilterProxyModel
 from PyQt6.QtGui import QColor, QStandardItemModel, QStandardItem, QCloseEvent, QMouseEvent
 from PyQt6.QtWidgets import (
@@ -61,8 +62,8 @@ def _retire_worker(worker: QThread) -> None:
 
 
 class _DryRunWorker(QThread):
-    progress   = pyqtSignal(int, int)
-    entry_done = pyqtSignal(dict)
+    progress   = pyqtSignal(int, int, arguments=[])
+    entry_done = pyqtSignal(dict, arguments=[])
 
     def __init__(self, tasks: list[tuple[list[str], list[str], str, dict]]) -> None:
         super().__init__()
@@ -308,8 +309,8 @@ def _style_chip_tabs(chips: list[QPushButton], colors: list[str], active_idx: in
 
 
 class _SearchableList(QWidget):
-    def __init__(self, items: list[str], color: str, parent=None) -> None:
-        super().__init__(parent)
+    def __init__(self, items: list[str], color: str, parent: Any = None) -> None:
+        super().__init__(cast(QWidget, parent))
         t   = current_theme()
         lay = QVBoxLayout(self)
         lay.setContentsMargins(0, 4, 0, 0)
@@ -391,8 +392,8 @@ class _SearchableList(QWidget):
 
 class _EntryTabWidget(_ChipStackMixin, QWidget):
 
-    def __init__(self, result: dict, parent=None) -> None:
-        super().__init__(parent)
+    def __init__(self, result: dict, parent: Any = None) -> None:
+        super().__init__(cast(QWidget, parent))
         t       = current_theme()
         to_copy = result["to_copy"]
         to_skip = result["to_skip"]
@@ -465,8 +466,8 @@ class _EntryTabWidget(_ChipStackMixin, QWidget):
 
 
 class _OverviewTab(QWidget):
-    def __init__(self, parent=None) -> None:
-        super().__init__(parent)
+    def __init__(self, parent: Any = None) -> None:
+        super().__init__(cast(QWidget, parent))
         t   = current_theme()
         lay = QVBoxLayout(self)
         lay.setContentsMargins(10, 10, 10, 10)
@@ -566,8 +567,8 @@ class _OverviewTab(QWidget):
 
 
 class _GlobalViewTab(_ChipStackMixin, QWidget):
-    def __init__(self, parent=None) -> None:
-        super().__init__(parent)
+    def __init__(self, parent: Any = None) -> None:
+        super().__init__(cast(QWidget, parent))
         t   = current_theme()
         lay = QVBoxLayout(self)
         lay.setContentsMargins(10, 8, 10, 8)
@@ -1011,8 +1012,8 @@ class DryRunDialog(_StandardKeysMixin, QDialog):
 
 class _ModeCard(QWidget):
 
-    def __init__(self, icon: str, title: str, subtitle: str, color: str, parent=None) -> None:
-        super().__init__(parent)
+    def __init__(self, icon: str, title: str, subtitle: str, color: str, parent: Any = None) -> None:
+        super().__init__(cast(QWidget, parent))
         t = current_theme()
         self.setCursor(Qt.CursorShape.PointingHandCursor)
         self._color = color

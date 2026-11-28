@@ -1,5 +1,5 @@
 from pathlib import Path
-from typing import Callable, TYPE_CHECKING
+from typing import Any, Callable, TYPE_CHECKING
 
 from PyQt6.QtCore import QThread, QTimer, Qt
 from PyQt6.QtGui import QTextCursor, QKeyEvent
@@ -120,7 +120,7 @@ def _build_scrollable_dialog(
         dlg, t, font_sz, title, close_text=" ",
     )
 
-    _shell_footer = _close_unused.parentWidget()
+    _shell_footer: Any = _close_unused.parentWidget()
     if _shell_footer is not None:
         lay.removeWidget(_shell_footer)
         _shell_footer.setParent(None)
@@ -484,6 +484,9 @@ def ask_profile_name(title: str, default: str, parent=None) -> str | None:
 
 
 class _StandardKeysMixin(_MixinBase):
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+
     def _handle_return(self, widget) -> bool:
         if isinstance(widget, QPushButton):
             widget.click()

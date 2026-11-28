@@ -1,5 +1,6 @@
 from datetime import datetime, timedelta
 
+from typing import Any, cast
 from PyQt6.QtCore import Qt, QPointF
 from PyQt6.QtGui import (
     QColor, QPainter, QPainterPath, QPen, QBrush, QFont, QFontMetrics,
@@ -67,9 +68,9 @@ class _BarChart(QWidget):
         title: str,
         bars: list[tuple[str, float, str]],
         fmt_fn=None,
-        parent=None,
+        parent: Any = None,
     ) -> None:
-        super().__init__(parent)
+        super().__init__(cast(QWidget, parent))
         self._title  = title
         self._bars   = bars
         self._fmt    = fmt_fn or (lambda v: f"{v:.0f}")
@@ -150,9 +151,9 @@ class _Sparkline(QWidget):
         points: list[tuple[datetime, float]],
         color: str,
         fmt_fn=None,
-        parent=None,
+        parent: Any = None,
     ) -> None:
-        super().__init__(parent)
+        super().__init__(cast(QWidget, parent))
         self._title  = title
         self._points = points
         self._color  = color

@@ -3,6 +3,7 @@ import re as _re
 import threading as _threading
 from functools import lru_cache
 
+from typing import Any
 from PyQt6.QtCore import Qt, QEvent, QObject
 from PyQt6.QtWidgets import QApplication, QDialog, QLabel, QPushButton, QScrollArea, QVBoxLayout, QWidget
 
@@ -490,7 +491,7 @@ class _TooltipClickFilter(QObject):
         self._html_text = html_text
         self._max_width = max_width
 
-    def eventFilter(self, a0: QObject | None, a1: QEvent | None) -> bool:
+    def eventFilter(self, a0, a1) -> bool:
         if a0 is self._host and a1 is not None and a1.type() == QEvent.Type.MouseButtonRelease:
             dlg = _TooltipDialog(self._host.window(), self._html_text, self._max_width)
             dlg.show()
@@ -537,7 +538,7 @@ def apply_tooltip(widget, text: str, max_width: int | None = None, *, wrap: bool
         widget.setCursor(Qt.CursorShape.WhatsThisCursor)
         if is_long:
             full_html = f"<div style='width:{max_width}px; white-space:normal;'>{text}</div>"
-            click_filter = _TooltipClickFilter(widget, full_html, max_width)
+            click_filter: Any = _TooltipClickFilter(widget, full_html, max_width)
             widget.installEventFilter(click_filter)
             _tooltip_click_filters.append(click_filter)
 

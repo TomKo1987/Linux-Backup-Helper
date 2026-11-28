@@ -25,6 +25,7 @@ import shutil
 import threading
 from pathlib import Path
 
+from typing import Any, cast
 from PyQt6.QtCore import QByteArray, QEvent, QObject, QThread, Qt, QTimer
 from PyQt6.QtGui import QIcon, QPixmap, QCloseEvent, QAction
 from PyQt6.QtWidgets import (
@@ -48,6 +49,9 @@ from ui_utils import _StandardKeysMixin, ask_profile_name, ask_yes_no
 from windows import base_window
 
 class _ScreenFitFilter(QObject):
+
+    def __init__(self, parent: Any = None) -> None:
+        super().__init__(cast(QObject, parent))
 
     def eventFilter(self, a0, a1) -> bool:
         if a1 is not None and a1.type() == QEvent.Type.Show and isinstance(a0, (QDialog, QMainWindow)):
@@ -528,7 +532,8 @@ def main():
         _os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
     app = QApplication(sys.argv)
-    app.installEventFilter(_ScreenFitFilter(app))
+    screen_fit_filter: Any = _ScreenFitFilter(app)
+    app.installEventFilter(screen_fit_filter)
     app.setWindowIcon(_make_icon())
     app.setApplicationName("Backup Helper")
     app.aboutToQuit.connect(release_session)

@@ -380,8 +380,8 @@ def _check_dotfile_status(sf: dict) -> "dict | None":
 
 
 class _CaptureWorker(QThread):
-    progress = pyqtSignal(str)
-    done = pyqtSignal(dict)
+    progress = pyqtSignal(str, arguments=[])
+    done = pyqtSignal(dict, arguments=[])
 
     def __init__(self, helper: LinuxDistroHelper) -> None:
         super().__init__()
@@ -450,8 +450,8 @@ class _CaptureWorker(QThread):
 
 
 class _VerifyWorker(QThread):
-    progress = pyqtSignal(str)
-    done = pyqtSignal(dict)
+    progress = pyqtSignal(str, arguments=[])
+    done = pyqtSignal(dict, arguments=[])
 
     def __init__(self, helper: LinuxDistroHelper) -> None:
         super().__init__()
