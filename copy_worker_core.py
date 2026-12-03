@@ -14,7 +14,6 @@ from urllib.parse import urlparse
 
 from drive_utils import is_smb, is_ssh, build_rsync_list_cmd, get_mounts, _SSH_USER_HOST_RE
 from state import logger, frozen_safe_env, _current_umask
-from themes import register_cache_invalidation_hook as _reg_cache_hook
 from translations import tr
 from translations_backup import register_backup_translations
 from ui_utils import format_size
@@ -55,16 +54,18 @@ def _scale_params(total: int) -> tuple[int, int, int]:
 _RSYNC_DELETE_RE = re.compile(r"^deleting\s+(.+)$")
 _TMP_NAME_RE = re.compile(r"\.\d+\.\d+(?:\.lnk|\.smb)?\.part\Z")
 
+# Nur fluechtige Sperr-/Cache-/Journal-Dateien. Bewusst KEINE Muster, die normale Nutzerdaten treffen
+# koennten (frueher: "Singleton*", "*-journal", "Local Storage", "leveldb", "*.ldb", "blob_storage" ...).
+# Jede so gefilterte Datei wird im lokalen Scan im Reiter "Skipped" mit Grund aufgefuehrt
+# (siehe filtered_reason in CopyWorker._scan_copy_local_pipelined).
 _SKIP_GLOBS: tuple[str, ...] = (
-    ".lock", "lockfile", ".lck", ".parentlock", "Singleton*",
-    "Network Cache", "startupCache", "jumpListCache",
-    "*.sqlite-wal", "*.sqlite-shm", "*-journal", "*_journal",
-    "*.db-wal", "*.db-shm",
-    "WebStorage", "Session Storage", "Local Storage", "leveldb", "*.ldb",
+    ".lock", "lockfile", ".lck", ".parentlock",
+    "SingletonLock", "SingletonCookie", "SingletonSocket",
+    "Network Cache", "startupCache", "jumpListCache", "GPUCache", "ShaderCache",
+    "*.sqlite-wal", "*.sqlite-shm", "*.sqlite-journal", "*.db-wal", "*.db-shm", "*.db-journal",
     "*.tmp", "*.baklz4",
     "recovery.jsonlz4", "recovery.baklz4", "sessionstore-backups",
     "Thumbs.db", ".DS_Store", ".quota", ".user64", ".healthcheck", ".active-update",
-    "GPUCache", "ShaderCache", "blob_storage",
     VERSION_INCOMPLETE_MARK,
 )
 
@@ -243,7 +244,8 @@ _smb_procs: dict[int, subprocess.Popen] = {}
 _smb_procs_lock = threading.Lock()
 
 
-def _scan_dir_entries(src: str, dst: str, excl: frozenset, cancel: threading.Event):
+def _scan_dir_entries(src: str, dst: str, excl: frozenset, cancel: threading.Event,
+                      filtered: "list[tuple[str, int]] | None" = None):
     join     = os.path.join
     skip     = _should_skip
     is_set   = cancel.is_set
@@ -255,6 +257,12 @@ def _scan_dir_entries(src: str, dst: str, excl: frozenset, cancel: threading.Eve
                 break
             name = e.name
             if skip(name) or (name.endswith(".part") and tmp_re.search(name)):
+                if filtered is not None and not (name.endswith(".part") and tmp_re.search(name)):
+                    try:
+                        filtered.append((e.path, 0 if e.is_dir(follow_symlinks=False)
+                                         else e.stat(follow_symlinks=False).st_size))
+                    except OSError:
+                        filtered.append((e.path, 0))
                 continue
             path = e.path
             if has_excl and path in excl:
@@ -720,20 +728,6 @@ def _apply_dir_attrs(entries: list[tuple[str, int, int, int, int, int]]) -> None
                 os.utime(path, ns=(atime_ns, mtime_ns))
             except OSError as exc:
                 logger.debug("utime %s failed: %s", path, exc)
-
-
-@lru_cache(maxsize=256)
-def _cached_mono_style(size: int, color: str, bold: bool = False, extra: str = "") -> str:
-    s = f"font-family:monospace;font-size:{size}px;color:{color};"
-    if bold:
-        s += "font-weight:bold;"
-    return s + extra
-
-
-def _invalidate_copy_worker_caches() -> None: _cached_mono_style.cache_clear()
-
-_reg_cache_hook(_invalidate_copy_worker_caches)
-del _reg_cache_hook
 
 
 def _format_unit(value: float) -> str:

@@ -152,14 +152,6 @@ def _is_up_to_date_local(dst: str, src_st: "os.stat_result",
     return _content_matches(src, dst, src_st, d, probe=probe) and not _meta_pending(dst, src_st, d, probe=probe)
 
 
-def _unchanged(src: str, dst: str, src_st: "os.stat_result") -> bool:
-    try:
-        d = os.lstat(dst)
-    except OSError:
-        return False
-    return _content_matches(src, dst, src_st, d) and not _meta_pending(dst, src_st, d)
-
-
 def _is_symlink_up_to_date(dst: str, target: str) -> bool:
     try:
         return os.path.islink(dst) and os.readlink(dst) == target
@@ -920,7 +912,7 @@ class CopyWorker(QThread):
         for t in tasks:
             if not isinstance(t, (list, tuple)) or len(t) < 3:
                 continue
-            title = str(t[2]) if len(t) > 2 else ""
+            title = str(t[2])
             if not title or title in result:
                 continue
             pre = list(t[4]) if len(t) > 4 and isinstance(t[4], list) else []
@@ -1571,6 +1563,7 @@ class CopyWorker(QThread):
             return 0
 
         up_to_date = tr("Up to date")
+        filtered_reason = tr("Filtered: lock/cache/temporary file")
         pipe_q: queue.Queue = queue.Queue()
         pipe_room = threading.Condition()
         pipe_queued = [0]
@@ -1680,11 +1673,12 @@ class CopyWorker(QThread):
                         local_n += 1
                         local_work += COST_FILE
                         continue
-                    for is_dir, path, dst_path, entry_stat in _scan_dir_entries(_src, _dst, _excl, cancel):
+                    filtered: list = []
+                    for is_dir, path, dst_path, entry_stat in _scan_dir_entries(_src, _dst, _excl, cancel, filtered):
                         if is_dir:
                             _eq((path, dst_path, _title, _excl, entry_stat))
                         elif (entry_stat is not None and entry_stat is not True
-                              and _unchanged(path, dst_path, entry_stat)):
+                              and _is_up_to_date_local(dst_path, entry_stat, src=path)):
                             size = entry_stat.st_size
                             sbuf.record_skip(path, size, _title, up_to_date)
                             local_n += 1
@@ -1710,6 +1704,13 @@ class CopyWorker(QThread):
                                 batch = []
                                 batch_work = 0
                                 batch_size = 0
+                    for f_path, f_size in filtered:
+                        sbuf.record_skip(f_path, f_size, _title, filtered_reason)
+                        local_n += 1
+                        local_work += COST_SKIP
+                    if sbuf.pending >= lb_now:
+                        sbuf.flush()
+                        last_sfl = time.monotonic()
                 except NotADirectoryError:
                     single_st = _single_file_stat(_src)
                     size = _entry_size(single_st)

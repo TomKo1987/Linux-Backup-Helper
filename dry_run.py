@@ -18,9 +18,17 @@ from drive_utils import is_smb, is_ssh
 from state import S
 from themes import current_theme, font_sz
 from translations import tr
-from ui_utils import color_style, _StandardKeysMixin, size_to_screen
+from ui_utils import color_style, rgba, _StandardKeysMixin, size_to_screen
 
 __all__ = ["DryRunDialog", "DryRunModeDialog", "launch_dry_run"]
+
+
+def _flat_stat_style(color: str) -> str:
+    return (
+        f"QPushButton{{color:{color};font-size:{font_sz(1)}px;font-weight:bold;"
+        f"background:transparent;border:none;padding:4px 6px;}}"
+        f"QPushButton:hover{{background:{rgba(color, 0x18)};border-radius:4px;}}"
+    )
 
 
 def _hline(color: str) -> QFrame:
@@ -252,21 +260,10 @@ class _DryRunWorker(QThread):
         errors: list[tuple[str, str]],
     ) -> None:
         src_file_str = str(src_file)
+        dst_file_str = str(dst_file)
 
         if os.path.islink(src_file_str):
-            try:
-                target = os.readlink(src_file_str)
-            except OSError as e:
-                errors.append((rel_name, str(e)))
-                return
-
-            dst_file_str = str(dst_file)
-            if not os.path.lexists(dst_file_str):
-                to_copy.append((rel_name, "new"))
-            elif _is_symlink_up_to_date(dst_file_str, target):
-                to_skip.append(rel_name)
-            else:
-                to_copy.append((rel_name, "modified"))
+            _DryRunWorker._classify_symlink(src_file_str, rel_name, dst_file_str, to_copy, to_skip, errors)
             return
 
         try:
@@ -274,17 +271,7 @@ class _DryRunWorker(QThread):
         except OSError as e:
             errors.append((rel_name, str(e)))
             return
-
-        try:
-            dst_st = os.lstat(dst_file)
-        except OSError:
-            to_copy.append((rel_name, "new"))
-            return
-
-        if _is_up_to_date_local(str(dst_file), src_stat, dst_st=dst_st, probe=False, src=src_file_str):
-            to_skip.append(rel_name)
-        else:
-            to_copy.append((rel_name, "modified"))
+        _DryRunWorker._classify_stat(rel_name, src_file_str, dst_file_str, src_stat, to_copy, to_skip)
 
 
 def _style_chip_tabs(chips: list[QPushButton], colors: list[str], active_idx: int) -> None:
@@ -332,7 +319,7 @@ class _SearchableList(QWidget):
         self._list.setStyleSheet(
             f"QListWidget{{background:{t['bg3']};border:1px solid {t['header_sep']};"
             f"color:{color};font-family:monospace;font-size:{font_sz(-2)}px;}}"
-            f"QListWidget::item:selected{{background:{t['accent']}22;color:{t['text']};}}"
+            f"QListWidget::item:selected{{background:{rgba(t['accent'], 0x22)};color:{t['text']};}}"
             f"QListWidget::item:hover{{background:{t['bg2']};}}"
         )
         self._all_items = items
@@ -460,7 +447,7 @@ class _EntryTabWidget(_ChipStackMixin, QWidget):
         lbl = QLabel(text)
         lbl.setStyleSheet(
             f"color:{color};font-size:{font_sz(-2)}px;font-weight:bold;"
-            f"background:{color}22;border-radius:4px;padding:1px 8px;"
+            f"background:{rgba(color, 0x22)};border-radius:4px;padding:1px 8px;"
         )
         return lbl
 
@@ -512,7 +499,7 @@ class _OverviewTab(QWidget):
             f"QTableView{{background:{t['bg3']};alternate-background-color:{t['bg2']};"
             f"color:{t['text']};border:1px solid {t['header_sep']};gridline-color:{t['header_sep']};"
             f"font-size:{font_sz(-1)}px;}}"
-            f"QTableView::item:selected{{background:{t['accent']}33;}}"
+            f"QTableView::item:selected{{background:{rgba(t['accent'], 0x33)};}}"
             f"QHeaderView::section{{background:{t['bg2']};color:{t['text_dim']};"
             f"font-size:{font_sz(-2)}px;font-weight:bold;padding:4px 8px;"
             f"border:none;border-bottom:1px solid {t['header_sep']};}}"
@@ -743,7 +730,7 @@ class DryRunDialog(_StandardKeysMixin, QDialog):
         mode_pill = QLabel(tr("{icon}  {label} Mode", icon=mode_icon, label=mode_label))
         mode_pill.setStyleSheet(
             f"color:{mode_color};font-size:{font_sz(-1)}px;font-weight:bold;"
-            f"background:{mode_color}22;border:1px solid {mode_color}55;"
+            f"background:{rgba(mode_color, 0x22)};border:1px solid {rgba(mode_color, 0x55)};"
             f"border-radius:10px;padding:3px 12px;"
         )
         mode_pill.setAlignment(Qt.AlignmentFlag.AlignCenter)
@@ -851,11 +838,7 @@ class DryRunDialog(_StandardKeysMixin, QDialog):
 
     def _stat_btn(self, text: str, color: str, page: int) -> QPushButton:
         btn = QPushButton(text)
-        btn.setStyleSheet(
-            f"QPushButton{{color:{color};font-size:{font_sz(1)}px;font-weight:bold;"
-            f"background:transparent;border:none;padding:4px 6px;}}"
-            f"QPushButton:hover{{background:{color}18;border-radius:4px;}}"
-        )
+        btn.setStyleSheet(_flat_stat_style(color))
         btn.setCursor(Qt.CursorShape.PointingHandCursor)
         btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         btn.clicked.connect(lambda: self._goto_global(page))
@@ -999,11 +982,7 @@ class DryRunDialog(_StandardKeysMixin, QDialog):
 
         def _upd(btn: QPushButton, text: str, color: str) -> None:
             btn.setText(text)
-            btn.setStyleSheet(
-                f"QPushButton{{color:{color};font-size:{font_sz(1)}px;font-weight:bold;"
-                f"background:transparent;border:none;padding:4px 6px;}}"
-                f"QPushButton:hover{{background:{color}18;border-radius:4px;}}"
-            )
+            btn.setStyleSheet(_flat_stat_style(color))
 
         _upd(self._lbl_copy,  tr("{n:,}  to copy", n=self._total_copy),     t["info"])
         _upd(self._lbl_skip,  tr("{n:,}  up-to-date", n=self._total_skip),  t["success"])

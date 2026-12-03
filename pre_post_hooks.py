@@ -1,3 +1,4 @@
+import re
 import shlex
 import threading
 
@@ -20,6 +21,40 @@ _MAX_HOOKS = 20
 _HOOK_TIMEOUT = 3600
 
 
+_SHELL_OPS_RE = re.compile(r"^[();<>|&]+$")
+_SINGLE_QUOTED_RE = re.compile(r"'[^']*'")
+_QUOTED_RE = re.compile(r"'[^']*'|\"[^\"]*\"")
+_ELEVATORS = ("sudo", "doas")
+_POST_HINT = "Post-hooks also run after a failed pre-hook, so cleanup (e.g. unmount) always happens."
+_SHELL_HINT = ("Commands run directly. If they contain shell syntax (&amp;&amp;, |, ;, &gt;, $VAR, *) they run "
+               "via <tt>sh -c</tt>. For sudo with shell syntax use <tt>sudo sh -c '…'</tt>.")
+
+
+def _needs_shell(cmd: str) -> bool:
+    """True, wenn der Hook echte Shell-Syntax enthaelt (&&, |, ;, >, $VAR, `..`, ~, Globs).
+
+    Kommandos mit fuehrendem sudo/doas loesen die Shell nur durch Operatoren aus; so bleibt der
+    sudo-Passwortmechanismus von run_user_command fuer einfache Aufrufe erhalten.
+    """
+    try:
+        lex = shlex.shlex(cmd, posix=False, punctuation_chars=True)
+        tokens = list(lex)
+    except ValueError:
+        return False
+    if any(_SHELL_OPS_RE.match(t) for t in tokens):
+        return True
+    if not tokens or tokens[0] in _ELEVATORS:
+        return False
+    for t in tokens:
+        expandable = _SINGLE_QUOTED_RE.sub("", t)
+        if "$" in expandable or "`" in expandable:
+            return True
+        bare = _QUOTED_RE.sub("", t)
+        if bare.startswith("~") or any(c in bare for c in "*?["):
+            return True
+    return False
+
+
 def run_hooks(hooks: list[str], *, abort_on_error: bool = True, label: str = "",
               cancel: "threading.Event | None" = None) -> tuple[bool, list[str]]:
     from privileged import run_user_command
@@ -37,12 +72,18 @@ def run_hooks(hooks: list[str], *, abort_on_error: bool = True, label: str = "",
         cmd = raw_cmd.strip()
         if not cmd or cmd.startswith("#"):
             continue
-        try:
-            tokens = shlex.split(cmd)
-        except ValueError as exc:
-            if _fail(f"Hook parse error ({label!r}): {exc} — command: {cmd!r}"):
-                return False, errors
-            continue
+        if _needs_shell(cmd):
+            tokens = ["sh", "-c", cmd]
+            if cmd.split(None, 1)[0] in _ELEVATORS:
+                logger.warning("run_hooks: [%s] sudo/doas inside a shell command cannot use the stored password "
+                               "— use: sudo sh -c '...'", label or "hook")
+        else:
+            try:
+                tokens = shlex.split(cmd)
+            except ValueError as exc:
+                if _fail(f"Hook parse error ({label!r}): {exc} — command: {cmd!r}"):
+                    return False, errors
+                continue
 
         logger.info("run_hooks: [%s] %s", label or "hook", cmd)
         try:
@@ -115,12 +156,7 @@ class _HookList(QWidget):
             self._lw.addItem(it)
 
     def _sync_from_widget(self) -> None:
-        hooks: list[str] = []
-        for i in range(self._lw.count()):
-            it = self._lw.item(i)
-            if it is not None:
-                hooks.append(it.text())
-        self._hooks = hooks
+        self._hooks = self.get_hooks()
 
     def _add(self) -> None:
         self._sync_from_widget()
@@ -208,6 +244,7 @@ class HooksDialog(_StandardKeysMixin, QDialog):
             "Post-hooks run <b>after</b> the copy finishes (even on cancel).<br>"
             "A failing pre-hook will abort the operation for this entry. "
             "Post-hook failures are logged but do not affect the result.")
+            + "<br>" + tr(_SHELL_HINT) + "<br>" + tr(_POST_HINT)
         )
         info.setTextFormat(Qt.TextFormat.RichText)
         info.setWordWrap(True)

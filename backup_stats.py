@@ -4,7 +4,7 @@ from typing import Any, cast
 from PyQt6.QtCore import Qt, QPointF
 from PyQt6.QtGui import (
     QColor, QPainter, QPainterPath, QPen, QBrush, QFont, QFontMetrics,
-    QLinearGradient, QPaintEvent, QCloseEvent,
+    QLinearGradient, QPaintEvent,
 )
 from PyQt6.QtWidgets import (
     QComboBox, QDialog, QFrame, QHBoxLayout, QLabel,
@@ -15,7 +15,7 @@ from history import load_history as _load_all_history, _fmt_duration as _fmt_dur
 from state import S
 from themes import current_theme, font_sz, register_style_listener, unregister_style_listener
 from translations import tr
-from ui_utils import _StandardKeysMixin, build_dialog_shell, clear_layout, color_style, sep, size_to_screen
+from ui_utils import _StandardKeysMixin, build_dialog_shell, clear_layout, color_style, sep, size_to_screen, with_alpha
 
 
 def _parse_ts(ts: str) -> datetime | None:
@@ -126,7 +126,7 @@ class _BarChart(QWidget):
 
             grad = QLinearGradient(x, y, x, pad_t + chart_h)
             grad.setColorAt(0.0, QColor(color))
-            grad.setColorAt(1.0, QColor(color + "44"))
+            grad.setColorAt(1.0, with_alpha(color, 0x44))
             p.setBrush(QBrush(grad))
             p.setPen(Qt.PenStyle.NoPen)
             p.drawRoundedRect(x, y, bar_w, bh, 3, 3)
@@ -197,8 +197,8 @@ class _Sparkline(QWidget):
         path.lineTo(pl + cw, pt + ch)
         path.closeSubpath()
         grad = QLinearGradient(0, pt, 0, pt + ch)
-        grad.setColorAt(0.0, QColor(self._color + "88"))
-        grad.setColorAt(1.0, QColor(self._color + "00"))
+        grad.setColorAt(0.0, with_alpha(self._color, 0x88))
+        grad.setColorAt(1.0, with_alpha(self._color, 0x00))
         p.setBrush(QBrush(grad))
         p.setPen(Qt.PenStyle.NoPen)
         p.drawPath(path)
@@ -245,9 +245,9 @@ class BackupStatsDialog(_StandardKeysMixin, QDialog):
         self._reload()
         register_style_listener(self._reload)
 
-    def closeEvent(self, a0: QCloseEvent | None) -> None:
+    def done(self, a0: int) -> None:
         unregister_style_listener(self._reload)
-        super().closeEvent(a0)
+        super().done(a0)
 
     def _build_shell(self) -> None:
         t = current_theme()

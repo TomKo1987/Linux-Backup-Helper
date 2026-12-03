@@ -2,7 +2,7 @@ from pathlib import Path
 from typing import Any, Callable, TYPE_CHECKING
 
 from PyQt6.QtCore import QThread, QTimer, Qt
-from PyQt6.QtGui import QTextCursor, QKeyEvent
+from PyQt6.QtGui import QColor, QTextCursor, QKeyEvent
 from PyQt6.QtWidgets import (
     QAbstractButton, QApplication, QCheckBox, QDialog, QDialogButtonBox, QFileDialog, QFrame,
     QGridLayout, QHBoxLayout, QLabel, QLayout, QLineEdit, QMessageBox, QPushButton,
@@ -21,6 +21,19 @@ else:
 _SIZE_UNITS = ("B", "KB", "MB", "GB", "TB")
 
 _orphaned_threads: "set[QThread]" = set()
+
+
+def with_alpha(color: str, alpha: int) -> QColor:
+    """Farbe mit Alpha 0-255. Qt liest '#RRGGBBAA' als '#AARRGGBB' - niemals Hex-Suffix anhaengen."""
+    c = QColor(color)
+    c.setAlpha(max(0, min(255, alpha)))
+    return c
+
+
+def rgba(color: str, alpha: int) -> str:
+    """Stylesheet-Farbwert 'rgba(r,g,b,a)' mit Alpha 0-255."""
+    c = with_alpha(color, alpha)
+    return f"rgba({c.red()},{c.green()},{c.blue()},{c.alpha()})"
 
 
 def stop_thread(worker: "QThread | None", timeout_ms: int = 3000) -> bool:

@@ -5,7 +5,6 @@ from pathlib import Path
 from typing import TypedDict
 
 from PyQt6.QtCore import QThread, pyqtSignal
-from PyQt6.QtGui import QCloseEvent
 from PyQt6.QtWidgets import (
     QDialog, QFrame, QHBoxLayout, QLabel, QProgressBar,
     QPushButton, QVBoxLayout,
@@ -146,45 +145,44 @@ class _CheckWorker(QThread):
                     ok = False
                     continue
 
-                if src_info and dst_info:
-                    if src_info["total_size"] > 0:
-                        ratio = dst_info["total_size"] / src_info["total_size"]
-                        if ratio < 0.8:
-                            issues.append(
-                                tr("Destination is only {pct:.0f}% of source size "
-                                   "({dst_size} vs "
-                                   "{src_size})",
-                                   pct=ratio * 100,
-                                   dst_size=format_size(dst_info['total_size']),
-                                   src_size=format_size(src_info['total_size']))
-                            )
-                            ok = False
+                if src_info["total_size"] > 0:
+                    ratio = dst_info["total_size"] / src_info["total_size"]
+                    if ratio < 0.8:
+                        issues.append(
+                            tr("Destination is only {pct:.0f}% of source size "
+                               "({dst_size} vs "
+                               "{src_size})",
+                               pct=ratio * 100,
+                               dst_size=format_size(dst_info['total_size']),
+                               src_size=format_size(src_info['total_size']))
+                        )
+                        ok = False
 
-                    if src_info["file_count"] > 10:
-                        fc_ratio = (dst_info["file_count"] or 0) / src_info["file_count"]
-                        if fc_ratio < 0.9:
-                            issues.append(
-                                tr("Fewer files at destination: "
-                                   "{dst_count} vs {src_count}",
-                                   dst_count=dst_info['file_count'], src_count=src_info['file_count'])
-                            )
-                            ok = False
+                if src_info["file_count"] > 10:
+                    fc_ratio = (dst_info["file_count"] or 0) / src_info["file_count"]
+                    if fc_ratio < 0.9:
+                        issues.append(
+                            tr("Fewer files at destination: "
+                               "{dst_count} vs {src_count}",
+                               dst_count=dst_info['file_count'], src_count=src_info['file_count'])
+                        )
+                        ok = False
 
-                    if dst_info["mtime_newest"] > 0 and src_info["mtime_newest"] > 0:
-                        age_dst = time.time() - dst_info["mtime_newest"]
-                        age_src = time.time() - src_info["mtime_newest"]
-                        if age_dst > 7 * 86400 and age_src < age_dst - 86400:
-                            issues.append(
-                                tr("Backup may be stale — destination last updated "
-                                   "{dst_age}, "
-                                   "source changed {src_age}",
-                                   dst_age=_age(dst_info['mtime_newest']),
-                                   src_age=_age(src_info['mtime_newest']))
-                            )
-                            ok = False
+                if dst_info["mtime_newest"] > 0 and src_info["mtime_newest"] > 0:
+                    age_dst = time.time() - dst_info["mtime_newest"]
+                    age_src = time.time() - src_info["mtime_newest"]
+                    if age_dst > 7 * 86400 and age_src < age_dst - 86400:
+                        issues.append(
+                            tr("Backup may be stale — destination last updated "
+                               "{dst_age}, "
+                               "source changed {src_age}",
+                               dst_age=_age(dst_info['mtime_newest']),
+                               src_age=_age(src_info['mtime_newest']))
+                        )
+                        ok = False
 
-                src_names = src_info["names"] if src_info else set()
-                dst_names = dst_info["names"] if dst_info else set()
+                src_names = src_info["names"]
+                dst_names = dst_info["names"]
                 missing   = src_names - dst_names
                 if missing and len(missing) <= 5:
                     issues.append(
@@ -279,9 +277,9 @@ class IntegrityCheckerDialog(_StandardKeysMixin, QDialog):
         self._results: list[dict] = []
         self._build()
 
-    def closeEvent(self, a0: QCloseEvent | None) -> None:
+    def done(self, a0: int) -> None:
         stop_thread(self._worker, 5000)
-        super().closeEvent(a0)
+        super().done(a0)
 
     def _build(self) -> None:
         t = current_theme()

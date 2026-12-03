@@ -4,12 +4,16 @@ import threading
 import time
 from collections import deque
 from dataclasses import dataclass
+from functools import lru_cache
 
 from PyQt6.QtCore import Qt, QElapsedTimer, QRectF, QTimer, pyqtSignal
-from PyQt6.QtGui import QBrush, QColor, QFont, QIntValidator, QLinearGradient, QPainter, QPainterPath, QPen, QResizeEvent, QCloseEvent
+from PyQt6.QtGui import (
+    QBrush, QColor, QFont, QFontDatabase, QFontMetrics, QIntValidator, QLinearGradient, QPainter, QPainterPath, QPen,
+    QResizeEvent, QCloseEvent,
+)
 from PyQt6.QtWidgets import (
     QPushButton, QScrollArea, QTabWidget, QVBoxLayout, QApplication, QWidget,
-    QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit, QMessageBox, QSizePolicy, QTextEdit,
+    QDialog, QFrame, QGridLayout, QHBoxLayout, QLabel, QLayout, QLineEdit, QMessageBox, QSizePolicy, QTextEdit,
 )
 
 from state import apply_replacements, logger
@@ -22,7 +26,7 @@ from copy_progress import (
     BAR_RANGE, STEP_COMPARE, STEP_CONFIRM, STEP_COPY, STEP_DELETE, STEP_HOOKS, STEP_SCAN,
     STEP_SYNC, STEP_VERSIONS, ProgressModel, ProgressView, Snapshot, format_duration,
 )
-from copy_worker_core import _format_unit, _cached_mono_style, _notify
+from copy_worker_core import _format_unit, _notify
 from copy_worker import CopyWorker, _NF_MARK, _ConfirmRequest
 
 _SEARCH_CACHE_MAX = 24
@@ -68,6 +72,279 @@ def _mix(a: QColor, b: QColor, f: float) -> QColor:
                   round(a.blue() + (b.blue() - a.blue()) * f))
 
 
+def _ui_family(mono: bool) -> str:
+    if mono:
+        return QFontDatabase.systemFont(QFontDatabase.SystemFont.FixedFont).family()
+    return QApplication.font().family()
+
+
+def _make_font(px: int, *, bold: bool = False, mono: bool = True) -> QFont:
+    font = QFont(_ui_family(mono))
+    font.setPixelSize(max(1, px))
+    font.setBold(bold)
+    return font
+
+
+@lru_cache(maxsize=512)
+def _font_metrics(px: int, bold: bool, mono: bool) -> QFontMetrics:
+    return QFontMetrics(_make_font(px, bold=bold, mono=mono))
+
+
+def _fit_px(text: str, width: int, base_px: int, min_px: int, *, bold: bool = False, mono: bool = True) -> int:
+    if width <= 0 or not text:
+        return base_px
+    advance = _font_metrics(base_px, bold, mono).horizontalAdvance(text)
+    if advance <= width:
+        return base_px
+    px = max(min_px, min(base_px, int(base_px * width / max(advance, 1))))
+    while px > min_px and _font_metrics(px, bold, mono).horizontalAdvance(text) > width:
+        px -= 1
+    return px
+
+
+def _notice(parent, title: str, text: str, icon: "QMessageBox.Icon" = QMessageBox.Icon.Warning) -> None:
+    box = QMessageBox(parent)
+    box.setIcon(icon)
+    box.setWindowTitle(title)
+    box.setText(text)
+    box.setStandardButtons(QMessageBox.StandardButton.Ok)
+    ok_btn = box.button(QMessageBox.StandardButton.Ok)
+    if ok_btn is not None:
+        ok_btn.setText(tr("OK"))
+    box.exec()
+
+
+class _FitLabel(QLabel):
+    def __init__(self, color: str, px: int, *, bold: bool = False, min_px: int = 8, mono: bool = True,
+                 align: Qt.AlignmentFlag = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                 worst: str = "") -> None:
+        super().__init__()
+        self._full = ""
+        self._min = min_px
+        self._base = max(px, min_px)
+        self._bold = bold
+        self._mono = mono
+        self._worst = worst
+        self._cur_px = 0
+        self._last_key: "tuple[str, int] | None" = None
+        self.setAlignment(align)
+        self.setTextFormat(Qt.TextFormat.PlainText)
+        self.setStyleSheet(f"color:{color}; background:transparent; border:none; padding:0px;")
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.setFixedHeight(_font_metrics(self._base, bold, mono).height() + 4)
+        self._apply_px(self._base)
+
+    def _apply_px(self, px: int) -> None:
+        if px != self._cur_px:
+            self._cur_px = px
+            self.setFont(_make_font(px, bold=self._bold, mono=self._mono))
+
+    def setText(self, a0: "str | None") -> None:
+        self._full = a0 or ""
+        self._refit()
+
+    def _refit(self) -> None:
+        width = self.width() - 2
+        key = (self._full, width)
+        if key == self._last_key:
+            return
+        self._last_key = key
+        if width <= 8:
+            QLabel.setText(self, self._full)
+            return
+        px = _fit_px(self._worst or self._full, width, self._base, self._min, bold=self._bold, mono=self._mono)
+        px = min(px, _fit_px(self._full, width, self._base, self._min, bold=self._bold, mono=self._mono))
+        self._apply_px(px)
+        metrics = _font_metrics(px, self._bold, self._mono)
+        shown = (metrics.elidedText(self._full, Qt.TextElideMode.ElideRight, width)
+                 if metrics.horizontalAdvance(self._full) > width else self._full)
+        QLabel.setText(self, shown)
+        self.setToolTip(self._full if (shown != self._full or px < self._base) else "")
+
+    def resizeEvent(self, a0: QResizeEvent | None) -> None:
+        super().resizeEvent(a0)
+        self._refit()
+
+
+class _FitButton(QPushButton):
+    def __init__(self, text: str, base_px: int = 0, height: int = 28) -> None:
+        super().__init__(text)
+        self._texts = [text]
+        self._base = base_px or font_sz()
+        self._cur_px = 0
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.setFixedHeight(height)
+
+    def add_alternate(self, text: str) -> None:
+        if text not in self._texts:
+            self._texts.append(text)
+            self._refit()
+
+    def _refit(self) -> None:
+        avail = self.width() - 22
+        if avail <= 8:
+            return
+        longest = max(self._texts, key=lambda x: _font_metrics(self._base, False, False).horizontalAdvance(x))
+        px = _fit_px(longest, avail, self._base, 8, mono=False)
+        if px != self._cur_px:
+            self._cur_px = px
+            self.setFont(_make_font(px, mono=False))
+
+    def resizeEvent(self, a0: QResizeEvent | None) -> None:
+        super().resizeEvent(a0)
+        self._refit()
+
+
+class _StatusBadge(QWidget):
+    _BORDER = 5
+    _PAD = 14
+
+    def __init__(self, px: int, bg: str) -> None:
+        super().__init__()
+        self._px = px
+        self._bg = QColor(bg)
+        self._icon = ""
+        self._text = ""
+        self._color = QColor("#ffffff")
+        self._border = QColor("#ffffff")
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.setFixedHeight(_font_metrics(px, True, True).height() + 16)
+
+    def set_status(self, icon: str, text: str, color: str, border: str) -> None:
+        new_color, new_border = QColor(color), QColor(border)
+        if (icon, text, new_color, new_border) == (self._icon, self._text, self._color, self._border):
+            return
+        self._icon, self._text, self._color, self._border = icon, text, new_color, new_border
+        self.update()
+
+    def paintEvent(self, a0) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
+        path = QPainterPath()
+        path.addRoundedRect(rect, 7, 7)
+        painter.fillPath(path, self._bg)
+        painter.save()
+        painter.setClipPath(path)
+        painter.fillRect(QRectF(rect.left(), rect.top(), self._BORDER, rect.height()), self._border)
+        painter.restore()
+        label = f"{self._icon}\u2009{self._text}" if self._icon else self._text
+        avail = int(rect.width() - self._BORDER - 2 * self._PAD)
+        if avail > 8 and label:
+            px = _fit_px(label, avail, self._px, 8, bold=True)
+            metrics = _font_metrics(px, True, True)
+            painter.setFont(_make_font(px, bold=True))
+            painter.setPen(self._color)
+            text_rect = QRectF(rect.left() + self._BORDER + self._PAD, rect.top(), avail, rect.height())
+            painter.drawText(text_rect, int(Qt.AlignmentFlag.AlignCenter),
+                             metrics.elidedText(label, Qt.TextElideMode.ElideRight, avail))
+        painter.end()
+
+
+class _SegmentBar(QWidget):
+    def __init__(self, colors: "tuple[str, str, str, str]", track: str) -> None:
+        super().__init__()
+        self._colors = tuple(QColor(c) for c in colors)
+        self._track = QColor(track)
+        self._counts: tuple[int, int, int, int] = (0, 0, 0, 0)
+        self.setFixedHeight(10)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+
+    def set_counts(self, counts: "tuple[int, int, int, int]") -> None:
+        if counts != self._counts:
+            self._counts = counts
+            self.update()
+
+    def paintEvent(self, a0) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        rect = QRectF(self.rect())
+        track = QPainterPath()
+        track.addRoundedRect(rect, 5, 5)
+        painter.fillPath(track, self._track)
+        total = sum(self._counts)
+        if total > 0:
+            painter.setClipPath(track)
+            left = rect.left()
+            for color, count in zip(self._colors, self._counts, strict=True):
+                if count <= 0:
+                    continue
+                width = rect.width() * count / total
+                painter.fillRect(QRectF(left, rect.top(), width, rect.height()), color)
+                left += width
+        painter.end()
+
+
+class _LegendItem(QWidget):
+    def __init__(self, color: str, text: str, px: int, text_color: str) -> None:
+        super().__init__()
+        lay = QHBoxLayout(self)
+        lay.setContentsMargins(0, 0, 0, 0)
+        lay.setSpacing(6)
+        dot = QLabel("\u25a0")
+        dot.setStyleSheet(f"color:{color}; background:transparent; border:none; padding:0px;")
+        dot.setFont(_make_font(px, mono=True))
+        dot.setFixedWidth(_font_metrics(px, False, True).horizontalAdvance("\u25a0") + 2)
+        label = _FitLabel(text_color, px)
+        label.setText(text)
+        lay.addWidget(dot, 0)
+        lay.addWidget(label, 1)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.setFixedHeight(label.height())
+
+
+class _EntryCell(QLabel):
+    _ICONS = ("\uf4bb", "\u21b7", "\U0001f5d1", "\u2717")
+
+    def __init__(self, theme: dict, px: int) -> None:
+        super().__init__()
+        self._t = theme
+        self._base = px
+        self._title = ""
+        self._counts: tuple[int, int, int, int] = (0, 0, 0, 0)
+        self._key: "tuple | None" = None
+        self.setTextFormat(Qt.TextFormat.RichText)
+        self.setWordWrap(False)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self.setStyleSheet("background:transparent; border:none; padding:2px 0px;")
+        self.setFont(_make_font(px))
+        self.setFixedHeight(_font_metrics(px, False, True).lineSpacing() * 2 + 6)
+
+    def set_data(self, title: str, counts: "tuple[int, int, int, int]") -> None:
+        self._title = title
+        self._counts = counts
+        self._refit()
+
+    def _refit(self) -> None:
+        width = self.width()
+        if width <= 8:
+            return
+        key = (self._title, self._counts, width)
+        if key == self._key:
+            return
+        self._key = key
+        t = self._t
+        colors = (t["success"], t["warning"], t["deleted"], t["error"])
+        parts = [(f"{icon} {n:,}", color) for icon, n, color in zip(self._ICONS, self._counts, colors, strict=True) if n]
+        plain = "  ".join(text for text, _c in parts)
+        px = _fit_px(plain, width, self._base, 8, mono=True) if plain else self._base
+        metrics = _font_metrics(px, False, True)
+        self.setFont(_make_font(px))
+        lines = self._title.split("<br>")
+        title_html = "<br>".join(
+            f"<span style='color:{t['text']};'>{html.escape(metrics.elidedText(line, Qt.TextElideMode.ElideRight, width))}</span>"
+            for line in lines)
+        counts_html = "&nbsp; ".join(f"<span style='color:{c};'>{html.escape(text)}</span>" for text, c in parts)
+        self.setText(f"{title_html}<br>{counts_html}")
+        self.setFixedHeight(metrics.lineSpacing() * (len(lines) + 1) + 6)
+        self.setToolTip(self._title.replace("<br>", "\n"))
+
+    def resizeEvent(self, a0: QResizeEvent | None) -> None:
+        super().resizeEvent(a0)
+        self._refit()
+
+
 class _ContrastBar(QWidget):
     _FRAME_MS = 16
 
@@ -87,21 +364,21 @@ class _ContrastBar(QWidget):
         self._timer = QTimer(self)
         self._timer.setInterval(self._FRAME_MS)
         self._timer.timeout.connect(self._step)
-        self.setMinimumHeight(46)
-        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+        self.setFixedHeight(46)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
 
     def apply_colors(self, c1: str, c2: str, track: str, border: str, text: str, size: int) -> None:
         self._c1, self._c2, self._track, self._border = QColor(c1), QColor(c2), QColor(track), QColor(border)
         self._text = QColor(text)
         self._px = max(9, size)
-        self.setMinimumHeight(max(46, self._px * 2 + 4))
+        self.setFixedHeight(max(46, self._px * 2 + 4))
         self.updateGeometry()
         self.update()
 
-    def _label_font(self) -> QFont:
+    def _label_font(self, px: int = 0) -> QFont:
         font = QFont(self.font().family())
         font.setBold(True)
-        font.setPixelSize(self._px)
+        font.setPixelSize(px or self._px)
         return font
 
     def set_label(self, text: str) -> None:
@@ -199,13 +476,25 @@ class _ContrastBar(QWidget):
         painter.end()
 
     def _paint_text(self, painter: QPainter, rect: QRectF, track: QPainterPath, fill: QPainterPath, fill_rect: QRectF) -> None:
-        painter.setFont(self._label_font())
         text_rect = rect.adjusted(12, 0, -12, 0)
+        avail = max(1, int(text_rect.width()))
+        font = self._label_font()
+        if QFontMetrics(font).horizontalAdvance(self._label) > avail:
+            lo, hi = 8, self._px
+            while lo < hi:
+                mid = (lo + hi + 1) // 2
+                if QFontMetrics(self._label_font(mid)).horizontalAdvance(self._label) <= avail:
+                    lo = mid
+                else:
+                    hi = mid - 1
+            font = self._label_font(lo)
+        label = QFontMetrics(font).elidedText(self._label, Qt.TextElideMode.ElideRight, avail)
+        painter.setFont(font)
         flags = int(Qt.AlignmentFlag.AlignCenter)
         track_col = _pick_text(self._text, self._track)
         if fill.isEmpty():
             painter.setPen(track_col)
-            painter.drawText(text_rect, flags, self._label)
+            painter.drawText(text_rect, flags, label)
             return
         center = rect.center().x()
         if fill_rect.left() <= center <= fill_rect.right() and fill_rect.width() > 0:
@@ -214,10 +503,10 @@ class _ContrastBar(QWidget):
             fill_col = _pick_text(self._text, _mix(self._c1, self._c2, 0.5))
         painter.setClipPath(fill.intersected(track))
         painter.setPen(fill_col)
-        painter.drawText(text_rect, flags, self._label)
+        painter.drawText(text_rect, flags, label)
         painter.setClipPath(track.subtracted(fill))
         painter.setPen(track_col)
-        painter.drawText(text_rect, flags, self._label)
+        painter.drawText(text_rect, flags, label)
         painter.setClipping(False)
 
 
@@ -231,44 +520,45 @@ class _ProgressStatCard:
     def set_size(self, text: str) -> None: self.size_lbl.setText(text)
 
 
-def _make_stat_card(color: "str | None", title: str, val: str = "0", size_title: int = 0, size_val: int = 0, bold_val: bool = True) -> _ProgressStatCard:
+def _make_stat_card(color: "str | None", title: str, val: str = "0", size_title: int = 0, size_val: int = 0, bold_val: bool = True,
+                    worst_val: str = "99,999") -> _ProgressStatCard:
     t       = current_theme()
     s_title = size_title or font_sz(3)
-    s_val   = size_val   or font_sz(16)
+    s_val   = size_val   or font_sz(10)
 
     frame = QFrame()
-    frame.setMinimumWidth(150)
     border = f"border-left:4px solid {color};" if color else ""
     frame.setStyleSheet(f"QFrame {{background:{t['bg3']}; border-radius:8px; {border}}}")
+    frame.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
 
     inner = QVBoxLayout(frame)
-    inner.setContentsMargins(16, 14, 16, 14)
+    inner.setContentsMargins(14, 8, 14, 8)
+    inner.setSpacing(2)
 
-    title_lbl = QLabel(title)
-    title_lbl.setStyleSheet(_cached_mono_style(s_title, t["text_dim"], extra="border:none;"))
+    title_lbl = _FitLabel(t["text_dim"], s_title)
+    title_lbl.setText(title)
 
-    val_lbl = QLabel(val)
-    val_lbl.setStyleSheet(_cached_mono_style(s_val, color or t["text"], bold=bold_val, extra="border:none;"))
-    val_lbl.setMinimumWidth(90 if color else 110)
-    val_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignBottom)
+    val_lbl = _FitLabel(color or t["text"], s_val, bold=bold_val, align=Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignBottom,
+                        worst=worst_val)
+    val_lbl.setText(val)
 
     inner.addWidget(title_lbl)
 
     val_row = QHBoxLayout()
-    val_row.setSpacing(5)
-    val_row.setContentsMargins(5, 2, 5, 2)
-    val_row.addWidget(val_lbl, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignBottom)
+    val_row.setSpacing(8)
+    val_row.setContentsMargins(2, 0, 2, 0)
+    val_row.addWidget(val_lbl, 5)
 
-    size_lbl = QLabel("")
+    size_lbl = _FitLabel(color or t["text"], font_sz(8), align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom,
+                         worst="999.9 GB")
     if color:
         size_lbl.setText("0 B")
-        size_lbl.setStyleSheet(_cached_mono_style(font_sz(14), color, extra="border:none;"))
-        size_lbl.setMinimumWidth(110)
-        size_lbl.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignBottom)
-        val_row.addWidget(size_lbl, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignBottom)
+        val_row.addWidget(size_lbl, 6)
+    else:
+        size_lbl.hide()
 
-    val_row.addStretch()
     inner.addLayout(val_row)
+    frame.setFixedHeight(inner.sizeHint().height())
 
     return _ProgressStatCard(frame=frame, val_lbl=val_lbl, size_lbl=size_lbl)
 
@@ -280,53 +570,38 @@ class _SummaryWidget(QWidget):
         self._t = current_theme()
         t = self._t
 
-        self._s_ok    = f"color:{t['success']};"
-        self._s_skip  = f"color:{t['warning']};"
-        self._s_del   = f"color:{t['deleted']};"
-        self._s_err   = f"color:{t['error']};"
-        self._s_dim   = f"color:{t['text_dim']};"
-        self._s_title = f"color:{t['text']};"
-        self._s_entry = _cached_mono_style(font_sz(-2), t["text"], extra="border:none; padding:2px 0px;")
-
         self._entry_results:    dict[str, list[int]] = {}
-        self._entry_row_labels: dict[str, QLabel]    = {}
+        self._entry_row_labels: dict[str, _EntryCell] = {}
         self._entry_grid_cols = 1
-        self._last_seg_counts: tuple[int, int, int, int] = (0, 0, 0, 0)
-        self._last_seg_avail = -1
 
         lay = QVBoxLayout(self)
-        lay.setContentsMargins(20, 20, 20, 20)
-        lay.setSpacing(12)
+        lay.setContentsMargins(12, 12, 12, 12)
+        lay.setSpacing(8)
 
         self.header_card = QFrame()
         self.header_card.setObjectName("headerCard")
         self.header_card.setStyleSheet(f"#headerCard{{background:{t['bg3']}; border-radius:10px; border-left:4px solid {t['accent']};}}")
 
         hdr = QGridLayout(self.header_card)
-        hdr.setContentsMargins(20, 15, 20, 15)
-        for i in range(3):
-            hdr.setColumnStretch(i, 1)
+        hdr.setContentsMargins(16, 8, 16, 8)
+        for i, weight in enumerate((4, 6, 4)):
+            hdr.setColumnStretch(i, weight)
 
-        self.op_lbl = QLabel("-")
-        self.op_lbl.setStyleSheet(_cached_mono_style(font_sz(10), t["accent"], bold=True))
+        self.op_lbl = _FitLabel(t["accent"], font_sz(10), bold=True)
+        self.op_lbl.setText("-")
 
-        self._status_center_lbl = QLabel()
-        self._status_center_lbl.setTextFormat(Qt.TextFormat.RichText)
-        self._status_center_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self._status_center_lbl.setStyleSheet("border:none; background:transparent;")
+        self._status_badge = _StatusBadge(font_sz(8), t["bg2"])
 
-        self.total_lbl = QLabel("")
-        self.total_lbl.setStyleSheet(
-            f"font-size:{font_sz(6)}px; color:{t['text']}; "
-            f"border:none; background:transparent; padding:0px;")
-        self.total_lbl.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.total_lbl = _FitLabel(t["text"], font_sz(6), mono=False,
+                                   align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                                   worst=tr("{total:,} files / {size}", total=9_999_999, size="999.9 GB"))
 
-        hdr.addWidget(self.op_lbl, 0, 0, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
-        hdr.addWidget(self._status_center_lbl, 0, 1, Qt.AlignmentFlag.AlignCenter | Qt.AlignmentFlag.AlignVCenter)
-        hdr.addWidget(self.total_lbl, 0, 2, Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        hdr.addWidget(self.op_lbl, 0, 0)
+        hdr.addWidget(self._status_badge, 0, 1)
+        hdr.addWidget(self.total_lbl, 0, 2)
 
         stats_lay = QGridLayout()
-        stats_lay.setSpacing(12)
+        stats_lay.setSpacing(8)
         for i in range(4):
             stats_lay.setColumnStretch(i, 1)
 
@@ -343,20 +618,19 @@ class _SummaryWidget(QWidget):
         self._progress_card.setStyleSheet(card_frame_style(t["bg3"]))
 
         prog_lay = QVBoxLayout(self._progress_card)
-        prog_lay.setContentsMargins(20, 14, 20, 14)
-        prog_lay.setSpacing(8)
+        prog_lay.setContentsMargins(16, 8, 16, 8)
+        prog_lay.setSpacing(4)
 
         prog_hdr = QHBoxLayout()
-        self._prog_title = QLabel(tr("Progress"))
-        self._prog_title.setStyleSheet(_cached_mono_style(font_sz(2), t["text_dim"], extra="border:none;"))
-        prog_hdr.addWidget(self._prog_title)
-        prog_hdr.addStretch()
+        self._prog_title = _FitLabel(t["text_dim"], font_sz(2))
+        self._prog_title.setText(tr("Progress"))
+        prog_hdr.addWidget(self._prog_title, 1)
 
-        self._prog_pct = QLabel("…")
-        self._prog_pct.setFixedWidth(60)
-        self._prog_pct.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self._prog_pct.setStyleSheet(_cached_mono_style(font_sz(2), t["text"], bold=True, extra="border:none;"))
-        prog_hdr.addWidget(self._prog_pct)
+        self._prog_pct = _FitLabel(t["text"], font_sz(2), bold=True,
+                                   align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self._prog_pct.setFixedWidth(max(60, _font_metrics(font_sz(2), True, True).horizontalAdvance("100%") + 14))
+        self._prog_pct.setText("…")
+        prog_hdr.addWidget(self._prog_pct, 0)
 
         self._progress_bar = _ContrastBar()
         self._progress_bar.set_busy()
@@ -366,12 +640,17 @@ class _SummaryWidget(QWidget):
         prog_lay.addWidget(self._progress_bar)
 
         metrics_lay = QHBoxLayout()
-        metrics_lay.setSpacing(12)
+        metrics_lay.setSpacing(8)
 
         _sz_title, _sz_val = font_sz(2), font_sz(10)
-        self._card_elapsed = _make_stat_card(None, tr("⏲️ Elapsed"), "--:--", size_title=_sz_title, size_val=_sz_val)
-        self._card_speed   = _make_stat_card(None, tr("🚤 Speed"),   "---",   size_title=_sz_title, size_val=_sz_val)
-        self._card_eta     = _make_stat_card(None, tr("🏁 ETA"),     "--:--", size_title=_sz_title, size_val=_sz_val)
+        _speed_worst = max(
+            (tr("{rate:.1f} MB/s", rate=999.9), tr("{rate:,.1f} files/s", rate=999.9), tr("1 file/{s:.1f}s", s=99.9), "999.9 KB/s"),
+            key=lambda x: _font_metrics(_sz_val, True, True).horizontalAdvance(x))
+        _eta_worst = max(("00:00:00", tr("Cancelled"), tr("Done")),
+                         key=lambda x: _font_metrics(_sz_val, True, True).horizontalAdvance(x))
+        self._card_elapsed = _make_stat_card(None, tr("⏲️ Elapsed"), "--:--", size_title=_sz_title, size_val=_sz_val, worst_val="00:00:00")
+        self._card_speed   = _make_stat_card(None, tr("🚤 Speed"),   "---",   size_title=_sz_title, size_val=_sz_val, worst_val=_speed_worst)
+        self._card_eta     = _make_stat_card(None, tr("🏁 ETA"),     "--:--", size_title=_sz_title, size_val=_sz_val, worst_val=_eta_worst)
 
         for card in (self._card_elapsed, self._card_speed, self._card_eta):
             metrics_lay.addWidget(card.frame)
@@ -381,47 +660,21 @@ class _SummaryWidget(QWidget):
         self._rate_card.setStyleSheet(card_frame_style(t["bg3"]))
 
         rate_lay = QVBoxLayout(self._rate_card)
-        rate_lay.setContentsMargins(20, 14, 20, 14)
-        rate_lay.setSpacing(8)
+        rate_lay.setContentsMargins(16, 8, 16, 8)
+        rate_lay.setSpacing(4)
 
-        bd_lbl = self._lbl(tr("File breakdown"), _cached_mono_style(font_sz(2), t["text_dim"], extra="border:none;"))
-        bd_lbl.setMinimumHeight(22)
+        bd_lbl = _FitLabel(t["text_dim"], font_sz(2))
+        bd_lbl.setText(tr("File breakdown"))
         rate_lay.addWidget(bd_lbl)
 
-        self._seg_track = QFrame()
-        self._seg_track.setFixedHeight(10)
-        self._seg_track.setStyleSheet(f"background:{t['header_sep']}; border-radius:5px;")
-
-        seg_row = QHBoxLayout(self._seg_track)
-        seg_row.setSpacing(0)
-        seg_row.setContentsMargins(0, 0, 0, 0)
-
-        self._seg_copied  = QFrame()
-        self._seg_skipped = QFrame()
-        self._seg_deleted = QFrame()
-        self._seg_errors  = QFrame()
-        self._seg_copied.setStyleSheet(f"background:{t['success']};")
-        self._seg_skipped.setStyleSheet(f"background:{t['warning']};")
-        self._seg_deleted.setStyleSheet(f"background:{t['deleted']};")
-        self._seg_errors.setStyleSheet(f"background:{t['error']};")
-
-        for seg in (self._seg_copied, self._seg_skipped, self._seg_deleted, self._seg_errors):
-            seg.setFixedHeight(10)
-            seg.setFixedWidth(0)
-            seg_row.addWidget(seg)
-        seg_row.addStretch(1)
+        self._seg_bar = _SegmentBar((t["success"], t["warning"], t["deleted"], t["error"]), t["header_sep"])
 
         legend_row = QHBoxLayout()
         legend_row.setSpacing(20)
-        legend_style = _cached_mono_style(font_sz(), t["text"], extra="border:none;")
         for key, text in (("success", tr("Copied")), ("warning", tr("Skipped")), ("deleted", tr("Deleted")), ("error", tr("Errors"))):
-            dot = QLabel(f"<span style='color:{t[key]}'>■</span>  {text}")
-            dot.setStyleSheet(legend_style)
-            dot.setMinimumHeight(22)
-            legend_row.addWidget(dot)
-        legend_row.addStretch()
+            legend_row.addWidget(_LegendItem(t[key], text, font_sz(), t["text"]), 1)
 
-        rate_lay.addWidget(self._seg_track)
+        rate_lay.addWidget(self._seg_bar)
         rate_lay.addLayout(legend_row)
 
         self._entry_card = QFrame()
@@ -429,9 +682,11 @@ class _SummaryWidget(QWidget):
         self._entry_card.setStyleSheet(card_frame_style(t["bg3"]))
 
         entry_lay = QVBoxLayout(self._entry_card)
-        entry_lay.setContentsMargins(15, 10, 15, 10)
-        entry_lay.setSpacing(5)
-        entry_lay.addWidget(self._lbl(tr("Entries processed"), _cached_mono_style(font_sz(2), t["text_dim"], extra="border:none;")))
+        entry_lay.setContentsMargins(12, 6, 12, 6)
+        entry_lay.setSpacing(3)
+        entries_title = _FitLabel(t["text_dim"], font_sz(2))
+        entries_title.setText(tr("Entries processed"))
+        entry_lay.addWidget(entries_title)
 
         scroll = QScrollArea()
         scroll.setWidgetResizable(True)
@@ -455,16 +710,12 @@ class _SummaryWidget(QWidget):
         lay.addLayout(metrics_lay)
         lay.addWidget(self._progress_card)
         lay.addWidget(self._rate_card)
-        self._entry_card.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self._entry_card.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
+        self._entry_card.setMinimumHeight(110)
         lay.addWidget(self._entry_card)
 
-    @staticmethod
-    def _lbl(text: str, style: str) -> QLabel:
-        w = QLabel(text)
-        w.setStyleSheet(style)
-        return w
-
-    def set_status_html(self, _html: str) -> None: self._status_center_lbl.setText(_html)
+    def set_status(self, icon: str, text: str, color: str, border: str) -> None:
+        self._status_badge.set_status(icon, text, color, border)
 
     def update_stats(self, operation: str, view: ProgressView, title: str, bar_text: str,
                      copied: int, skipped: int, errors: int, deleted: int, elapsed_s: int,
@@ -514,20 +765,7 @@ class _SummaryWidget(QWidget):
         bar.set_label(bar_text)
 
     def _update_segments(self, copied: int, skipped: int, deleted: int, errors: int) -> None:
-        counts = (copied, skipped, deleted, errors)
-        avail  = max(1, self._rate_card.width() - 40)
-        if counts == self._last_seg_counts and avail == self._last_seg_avail:
-            return
-        self._last_seg_counts = counts
-        self._last_seg_avail  = avail
-        segs  = (self._seg_copied, self._seg_skipped, self._seg_deleted, self._seg_errors)
-        total = copied + skipped + deleted + errors
-        if total == 0:
-            for seg in segs:
-                seg.setFixedWidth(0)
-            return
-        for seg, count in zip(segs, counts, strict=True):
-            seg.setFixedWidth(max(0, int(avail * count / total)))
+        self._seg_bar.set_counts((copied, skipped, deleted, errors))
 
     def _update_timing(self, view: ProgressView, elapsed_s: int, size_copied: int, finished: bool, cancelled: bool) -> None:
         speed_str = "---"
@@ -576,29 +814,15 @@ class _SummaryWidget(QWidget):
     def _refresh_entry_labels(self) -> None:
         rebuild = self._recalculate_grid()
         cols    = self._entry_grid_cols
-        labels  = self._entry_row_labels
-        results = self._entry_results
+        labels: dict[str, _EntryCell] = self._entry_row_labels
 
-        for title, (ok, skip, err, deleted) in results.items():
-            parts = []
-            if ok:      parts.append(f"<span style='{self._s_ok}'>  {ok:,}</span>")
-            if skip:    parts.append(f"<span style='{self._s_skip}'>↷ {skip:,}</span>")
-            if deleted: parts.append(f"<span style='{self._s_del}'>🗑 {deleted:,}</span>")
-            if err:     parts.append(f"<span style='{self._s_err}'>✗ {err:,}</span>")
-
-            suffix = "&nbsp; ".join(parts) if parts else f"<span style='{self._s_dim}'></span>"
-            safe_title = html.escape(title).replace("&lt;br&gt;", "<br>")
-            _html  = f"<span style='{self._s_title}'>{safe_title}</span><br>{suffix}"
-
+        for title, (ok, skip, err, deleted) in self._entry_results.items():
             lbl = labels.get(title)
             if lbl is None:
-                lbl = QLabel()
-                lbl.setTextFormat(Qt.TextFormat.RichText)
-                lbl.setWordWrap(False)
-                lbl.setStyleSheet(self._s_entry)
+                lbl = _EntryCell(self._t, font_sz(-2))
                 labels[title] = lbl
                 rebuild = True
-            lbl.setText(_html)
+            lbl.set_data(title, (ok, skip, deleted, err))
 
         if not rebuild:
             return
@@ -608,20 +832,22 @@ class _SummaryWidget(QWidget):
             item = grid.takeAt(0)
             if item is None:
                 break
-            w    = item.widget()
+            w = item.widget()
             if w:
                 w.hide()
 
+        rows = 0
         for idx, title in enumerate(sorted(labels)):
             row, col = divmod(idx, cols)
+            rows = row + 1
             labels[title].show()
-            grid.addWidget(labels[title], row, col, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-
-        self._entry_list_widget.adjustSize()
+            grid.addWidget(labels[title], row, col, Qt.AlignmentFlag.AlignTop)
+        for i in range(rows + 2):
+            grid.setRowStretch(i, 0)
+        grid.setRowStretch(rows, 1)
 
     def resizeEvent(self, a0: QResizeEvent | None) -> None:
         super().resizeEvent(a0)
-        self._update_segments(*self._last_seg_counts)
         if not self._entry_refresh_pending:
             self._entry_refresh_pending = True
             QTimer.singleShot(150, self._deferred_refresh_entry_labels)
@@ -654,7 +880,6 @@ class _LogWidget(QWidget):
         style_spin   = (f"QLineEdit{{border:1px solid {t['header_sep']}; border-radius:4px; "
                         f"padding:0 6px; background:{t['bg3']}; color:{t['text']}; font-weight:bold}}"
                         f"QLineEdit:focus{{border:1px solid {t['accent']}; background:{t['bg2']}}}")
-        style_muted  = f"color:{t['muted']}; font-size:{font_sz()}px; margin-left:10px;"
         style_btn = (f"QPushButton {{ background:{t['bg3']}; border:1px solid {t['header_sep']}; "
                      f"border-radius:4px; padding:2px 8px; color:{t['text']}; }}"
                      f"QPushButton:hover {{ background:{t['bg2']}; border-color:{t['accent']}; color:{t['highlight']}; }}"
@@ -665,73 +890,76 @@ class _LogWidget(QWidget):
         self._search.setPlaceholderText(tr(" 🔍  Search…"))
         self._search.setClearButtonEnabled(True)
         self._search.textChanged.connect(self._on_search)
-        self._search.setMinimumHeight(44)
+        self._search.setFixedHeight(44)
         self._search.setStyleSheet(style_search)
 
         self._view = QTextEdit()
         self._view.setReadOnly(True)
         self._view.setStyleSheet(style_view)
 
-        self._first = QPushButton("««")
-        self._prev  = QPushButton(tr("‹ Prev"))
-        self._next  = QPushButton(tr("Next ›"))
-        self._last  = QPushButton("»»")
+        self._first = _FitButton("««")
+        self._prev  = _FitButton(tr("‹ Prev"))
+        self._next  = _FitButton(tr("Next ›"))
+        self._last  = _FitButton("»»")
 
         for btn, cb in ((self._first, lambda: self._go(0)), (self._prev,  lambda: self._go(self._page - 1)),
                         (self._next,  lambda: self._go(self._page + 1)), (self._last,  lambda: self._go(self._pages() - 1))):
             btn.clicked.connect(cb)
-            btn.setMinimumHeight(28)
             btn.setStyleSheet(style_btn)
 
         self._spin = QLineEdit("1")
         self._spin.setValidator(QIntValidator(1, 99_999_999, self))
         self._spin.setStyleSheet(style_spin)
-        self._spin.setMinimumHeight(28)
-        self._spin.setFixedWidth(84)
+        self._spin.setFixedHeight(28)
+        self._spin.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self._spin.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._spin.returnPressed.connect(self._spin_changed)
 
-        self._page_lbl  = QLabel("")
-        self._page_lbl.setStyleSheet(f"color:{t['text']};")
-        self._page_lbl.setMinimumHeight(28)
-        self._total_lbl = QLabel("")
-        self._total_lbl.setStyleSheet(style_muted)
-        self._total_lbl.setMinimumHeight(28)
+        self._page_lbl  = _FitLabel(t["text"], font_sz(), bold=True, mono=False, worst="99,999,999")
+        self._total_lbl = _FitLabel(t["muted"], font_sz(), mono=False,
+                                    align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                                    worst=tr("({total:,} {word})", total=99_999_999, word=tr("entries")))
+        self._page_word = _FitLabel(t["text"], font_sz(), mono=False, align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self._page_word.setText(tr("Page"))
+        self._of_word = _FitLabel(t["text"], font_sz(), mono=False, align=Qt.AlignmentFlag.AlignCenter)
+        self._of_word.setText(tr("of"))
 
         nav = QHBoxLayout()
         nav.setContentsMargins(5, 5, 5, 5)
-        nav.setSpacing(8)
-        nav.addWidget(self._first)
-        nav.addWidget(self._prev)
-        nav.addStretch(1)
+        nav.setSpacing(6)
 
-        pg = QHBoxLayout()
-        pg.setSpacing(5)
-        for w in (QLabel(tr("Page")), self._spin, QLabel(tr("of")), self._page_lbl):
-            w.setMinimumHeight(28)
-            pg.addWidget(w)
-
-        nav.addLayout(pg)
-        nav.addStretch(1)
-        nav.addWidget(self._total_lbl)
-
-        self._copy_vis_btn = QPushButton(tr("📋 Copy Visible"))
+        self._copy_vis_btn = _FitButton(tr("📋 Copy Visible"))
         self._copy_vis_btn.setMinimumHeight(28)
         self._copy_vis_btn.setStyleSheet(style_btn)
         self._copy_vis_btn.setToolTip(tr("Copy visible entries on this page to the clipboard."))
         self._copy_vis_btn.clicked.connect(lambda: self._copy_to_clipboard(copy_all=False))
 
-        self._copy_all_btn = QPushButton(tr("📋 Copy All"))
+        self._copy_all_btn = _FitButton(tr("📋 Copy All"))
         self._copy_all_btn.setMinimumHeight(28)
         self._copy_all_btn.setStyleSheet(style_btn)
         self._copy_all_btn.setToolTip(tr("Copy all entries to the clipboard."))
         self._copy_all_btn.clicked.connect(lambda: self._copy_to_clipboard(copy_all=True))
 
-        nav.addWidget(self._copy_vis_btn)
-        nav.addWidget(self._copy_all_btn)
+        self._copy_vis_btn.add_alternate(tr("✓ Copied!"))
+        self._copy_all_btn.add_alternate(tr("✓ Copied!"))
 
-        nav.addWidget(self._next)
-        nav.addWidget(self._last)
+        def _weight(text: str) -> int:
+            return max(30, _font_metrics(font_sz(), False, False).horizontalAdvance(text) + 26)
+
+        for widget, weight in (
+            (self._first, _weight("««")),
+            (self._prev, _weight(self._prev.text())),
+            (self._page_word, _weight(tr("Page"))),
+            (self._spin, 84),
+            (self._of_word, _weight(tr("of"))),
+            (self._page_lbl, _weight("99,999")),
+            (self._total_lbl, _weight(tr("({total:,} {word})", total=99_999, word=tr("entries")))),
+            (self._copy_vis_btn, _weight(self._copy_vis_btn.text())),
+            (self._copy_all_btn, _weight(self._copy_all_btn.text())),
+            (self._next, _weight(self._next.text())),
+            (self._last, _weight("»»")),
+        ):
+            nav.addWidget(widget, weight)
 
         lay = QVBoxLayout(self)
         lay.setContentsMargins(3, 3, 3, 3)
@@ -832,7 +1060,7 @@ class _LogWidget(QWidget):
     def _update_nav(self) -> None:
         pages = self._pages()
         total = len(self._filtered)
-        self._page_lbl.setText(f"<b>{pages}</b>")
+        self._page_lbl.setText(f"{pages:,}")
         self._total_lbl.setText(tr("({total:,} {word})", total=total, word=tr("entry") if total == 1 else tr("entries")))
 
         self._spin.setText(str(self._page + 1))
@@ -925,10 +1153,9 @@ class CopyDialog(_StandardKeysMixin, QDialog):
                  op_kind: "str | None" = None, headless: bool = False,
                  advanced: bool = False, is_restore: bool = False) -> None:
         super().__init__(parent)
-        self.setWindowTitle(operation)
+        self.setWindowTitle(tr(operation))
         self._op_kind = op_kind
         self._headless = headless
-        self._advanced = advanced
 
         self._owns_lock = acquire_backup_lock()
         self._lock_denied = not self._owns_lock
@@ -942,7 +1169,7 @@ class CopyDialog(_StandardKeysMixin, QDialog):
             if headless:
                 QTimer.singleShot(0, self.reject)
             else:
-                QTimer.singleShot(0, lambda: (QMessageBox.warning(self, tr("Backup Already Running"), msg), self.reject()))
+                QTimer.singleShot(0, lambda: self._show_lock_denied(msg))
             self.worker = None
             return
 
@@ -957,6 +1184,10 @@ class CopyDialog(_StandardKeysMixin, QDialog):
             self._release_lock()
             raise
 
+    def _show_lock_denied(self, msg: str) -> None:
+        _notice(self, tr("Backup Already Running"), msg)
+        self.reject()
+
     def _setup(self, tasks, operation: str, advanced: bool, is_restore: bool) -> None:
         self._t = current_theme()
         t       = self._t
@@ -966,31 +1197,28 @@ class CopyDialog(_StandardKeysMixin, QDialog):
         self.c_de = t["deleted"]
         self.c_er = t["error"]
 
-        self._status_fs = font_sz(8)
-
         _screen = QApplication.primaryScreen()
         _geo = _screen.availableGeometry() if _screen else None
         if _geo is not None:
-            self.setMinimumSize(min(1000, int(_geo.width() * 0.5)),
-                                min(600, int(_geo.height() * 0.5)))
-            self.resize(min(1900, int(_geo.width() * 0.9)),
-                        min(925, int(_geo.height() * 0.9)))
+            win_w = max(640, min(1900, int(_geo.width() * 0.9)))
+            win_h = max(480, min(925, int(_geo.height() * 0.9)))
         else:
-            self.setMinimumSize(1000, 600)
-            self.resize(1400, 800)
+            win_w, win_h = 1400, 800
+        self.setFixedSize(win_w, win_h)
 
+        _font_metrics.cache_clear()
         self._operation = operation
+        self._op_text = tr(operation)
         self.worker     = CopyWorker(tasks, prepare=advanced, is_restore=is_restore, interactive=not self._headless)
         CopyDialog.active_workers.add(self.worker)
         self.copied = self.skipped = self.errors = self.deleted = 0
         self._final_elapsed: int | None = None
         self._finished = False
         self._cancelling = False
-        self._draining = False
         self._final_title = ""
         self._tick_count = 0
         self._model = ProgressModel()
-        self._last_status = ""
+        self._last_status: "tuple | None" = None
         self._last_tab_counts: tuple[int, int, int, int] = (-1, -1, -1, -1)
         self._pending_ok = deque()
         self._pending_sk = deque()
@@ -1021,11 +1249,17 @@ class CopyDialog(_StandardKeysMixin, QDialog):
             (self._pending_er, self._w_errors,  self._fmt_er),
         )
 
+        summary_scroll = QScrollArea()
+        summary_scroll.setWidgetResizable(True)
+        summary_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        summary_scroll.setStyleSheet("QScrollArea { background:transparent; border:none; }")
+        summary_scroll.setWidget(self._summary)
+
         summary_page = QWidget()
         sl = QVBoxLayout(summary_page)
         sl.setContentsMargins(0, 0, 0, 0)
         sl.setSpacing(0)
-        sl.addWidget(self._summary)
+        sl.addWidget(summary_scroll)
 
         self.tabs = QTabWidget()
         self.tabs.addTab(summary_page, tr("📋 Summary"))
@@ -1033,15 +1267,12 @@ class CopyDialog(_StandardKeysMixin, QDialog):
         self.tabs.addTab(self._w_skipped, tr("↷ Skipped (0)"))
         self.tabs.addTab(self._w_deleted, tr("🗑 Deleted (0)"))
         self.tabs.addTab(self._w_errors, tr("✗ Errors (0)"))
-        self.tabs.setStyleSheet(f"QTabWidget::pane {{border: none}} QTabBar::tab {{min-width: 100px; padding: 10px 16px}}"
-                                f"QTabBar::tab:selected {{background: {t['bg3']}; border-bottom: 2px solid {t['accent']}}}")
-        self.tabs.setElideMode(Qt.TextElideMode.ElideNone)
-        self.tabs.setUsesScrollButtons(True)
-        self.tabs.setSizePolicy(QSizePolicy.Policy.Expanding, self.tabs.sizePolicy().verticalPolicy())
+        self._fit_tab_bar(win_w)
         self.tabs.currentChanged.connect(self._on_tab_changed)
 
         self.cancel_btn = QPushButton(tr("⏹ Cancel"))
-        self.cancel_btn.setMinimumHeight(50)
+        self.cancel_btn.setFixedHeight(50)
+        self.cancel_btn.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.cancel_btn.setStyleSheet(
             f"QPushButton {{background: {t['bg3']}; border: 1px solid {t['header_sep']}; "
             f"border-radius: 4px; color: {t['text']};}}"
@@ -1055,6 +1286,7 @@ class CopyDialog(_StandardKeysMixin, QDialog):
         layout = QVBoxLayout(self)
         layout.setSpacing(3)
         layout.setContentsMargins(3, 3, 3, 3)
+        layout.setSizeConstraint(QLayout.SizeConstraint.SetNoConstraint)
         layout.addWidget(sep)
         layout.addWidget(self.tabs)
         layout.addWidget(self.cancel_btn)
@@ -1075,6 +1307,34 @@ class CopyDialog(_StandardKeysMixin, QDialog):
         self._render_progress()
         self.worker.start()
         self._tick.start(_UI_TICK_MS)
+
+    def _fit_tab_bar(self, win_w: int) -> None:
+        t = self._t
+        bar = self.tabs.tabBar()
+        if bar is None:
+            return
+        count = self.tabs.count()
+        tab_w = max(40, (win_w - 6 - 2) // max(1, count))
+        base_px = font_sz()
+        worst = (
+            tr("📋 Summary"),
+            tr("\uf4bb  Copied ({n:,})", n=999_999),
+            tr("↷ Skipped ({n:,})", n=999_999),
+            tr("🗑 Deleted ({n:,})", n=999_999),
+            tr("✗ Errors ({n:,})", n=999_999),
+        )
+        longest = max(worst, key=lambda x: _font_metrics(base_px, False, False).horizontalAdvance(x))
+        px = _fit_px(longest, tab_w - 12, base_px, 8, mono=False)
+        bar.setFont(_make_font(px, mono=False))
+        bar.setExpanding(False)
+        bar.setUsesScrollButtons(False)
+        bar.setElideMode(Qt.TextElideMode.ElideRight)
+        tab_h = _font_metrics(base_px, False, False).height() + 20
+        self.tabs.setStyleSheet(
+            f"QTabWidget::pane {{border: none}} "
+            f"QTabBar::tab {{min-width: {tab_w}px; max-width: {tab_w}px; height: {tab_h}px; padding: 0px;}}"
+            f"QTabBar::tab:selected {{background: {t['bg3']}; border-bottom: 2px solid {t['accent']}}}")
+        self.tabs.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
 
     def _elapsed_s(self) -> int: return self._final_elapsed if self._final_elapsed is not None else self.timer.elapsed() // 1000
 
@@ -1115,16 +1375,11 @@ class CopyDialog(_StandardKeysMixin, QDialog):
     @property
     def _display_size_deleted(self) -> int: return self._preseed_deleted_size + self._size_deleted
 
-    def _status_badge(self, icon: str, label: str, color: str, border: "str | None" = None) -> str:
-        border = border or color
-        return (f"<span style='display:inline-block; font-size:{self._status_fs}px; font-weight:bold; "
-                f"font-family:monospace; color:{color};background:{self._t['bg2']}; border-left:5px solid {border}; "
-                f"border-radius:7px;padding:6px 18px;'>{icon}&thinsp;{label}</span>")
-
-    def _set_status_html(self, html_text: str) -> None:
-        if html_text != self._last_status:
-            self._last_status = html_text
-            self._summary.set_status_html(html_text)
+    def _set_status(self, icon: str, label: str, color: str, border: "str | None" = None) -> None:
+        key = (icon, label, color, border or color)
+        if key != self._last_status:
+            self._last_status = key
+            self._summary.set_status(icon, label, color, border or color)
 
     def _release_lock(self) -> None:
         if self._owns_lock:
@@ -1170,7 +1425,7 @@ class CopyDialog(_StandardKeysMixin, QDialog):
 
     def _step_title(self, step: str) -> str:
         if step == STEP_COPY:
-            return tr("{op}…", op=self._operation)
+            return tr("{op}…", op=self._op_text)
         if step == STEP_SCAN:
             return tr("Scanning…")
         if step == STEP_COMPARE:
@@ -1197,7 +1452,7 @@ class CopyDialog(_StandardKeysMixin, QDialog):
             return cancelling, "⏹", cancelling, t["warning"], t["warning"], cancelling
         if step == STEP_COPY:
             if view.determinate:
-                badge = tr("{op}… {pct}%  ({done:,} / {total:,} files)", op=self._operation, pct=pct,
+                badge = tr("{op}… {pct}%  ({done:,} / {total:,} files)", op=self._op_text, pct=pct,
                            done=view.files_done, total=view.files_total)
                 bar = tr("{pct}%  —  {done:,} / {total:,} files", pct=pct, done=view.files_done, total=view.files_total)
             else:
@@ -1246,15 +1501,15 @@ class CopyDialog(_StandardKeysMixin, QDialog):
         elapsed = self._elapsed_s()
         if finished:
             self._summary.update_stats(
-                self._operation, view, self._final_title, self._final_bar_text(view, cancelled),
+                self._op_text, view, self._final_title, self._final_bar_text(view, cancelled),
                 self.copied, self.skipped, self._display_errors, self._display_deleted, elapsed,
                 self._size_copied, self._size_skipped, self._display_size_deleted,
                 self._size_total(snap), finished=True, cancelled=cancelled)
             return
         title, icon, badge, color, border, bar = self._describe(view)
-        self._set_status_html(self._status_badge(icon, badge, color, border))
+        self._set_status(icon, badge, color, border)
         self._summary.update_stats(
-            self._operation, view, title, bar,
+            self._op_text, view, title, bar,
             self.copied, self.skipped, self._display_errors, self._display_deleted, elapsed,
             self._size_copied, self._size_skipped, self._display_size_deleted,
             self._size_total(snap))
@@ -1395,7 +1650,7 @@ class CopyDialog(_StandardKeysMixin, QDialog):
             icon, label, col = "✓", tr("Done — {t}", t=tstr), self.c_ok
 
         self._final_title = tr("Cancelled") if cancelled else tr("Done")
-        self._set_status_html(self._status_badge(icon, label, col))
+        self._set_status(icon, label, col)
         self._render_progress(snap, finished=True, cancelled=cancelled)
         self._update_tab_labels()
 
@@ -1425,14 +1680,14 @@ class CopyDialog(_StandardKeysMixin, QDialog):
             errors_word = tr("errors") if disp_err != 1 else tr("error")
             if disp_err > 0:
                 _notify(
-                    tr("{op} completed with errors", op=self._operation),
+                    tr("{op} completed with errors", op=self._op_text),
                     tr("{c} {files} copied, {s} skipped{deleted}, {e} {errors}",
                        c=c, files=files_word, s=s, deleted=del_part, e=disp_err, errors=errors_word),
                     urgency="critical",
                 )
             else:
                 _notify(
-                    tr("{op} successfully completed", op=self._operation),
+                    tr("{op} successfully completed", op=self._op_text),
                     tr("{c} {files} copied, {s} skipped{deleted}",
                        c=c, files=files_word, s=s, deleted=del_part),
                     urgency="normal",
@@ -1444,7 +1699,6 @@ class CopyDialog(_StandardKeysMixin, QDialog):
             QTimer.singleShot(0, self._finish_headless)
             return
 
-        self._draining = True
         self._tick.timeout.disconnect(self._update_ui_tick)
         self._tick.timeout.connect(self._drain_tick)
         self._tick.start(_DRAIN_TICK_MS)
@@ -1472,7 +1726,6 @@ class CopyDialog(_StandardKeysMixin, QDialog):
         if self._has_pending():
             return
         self._tick.stop()
-        self._draining = False
         for w in (self._w_copied, self._w_skipped, self._w_deleted, self._w_errors):
             w.flush_final()
 

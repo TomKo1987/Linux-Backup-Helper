@@ -27,7 +27,6 @@ __all__ = [
 
 _VERSION_RE = re.compile(r"^(\d+) - \d{4}-\d{2}-\d{2} \d{2}-\d{2}-\d{2}$")
 _SSH_PREVIEW_TIMEOUT_S = 300
-_CONFIRM_PREVIEW_MAX = 200
 
 ConfirmFn = Callable[[str, "list[str]"], bool]
 ProgressFn = Callable[[str, int, int], None]

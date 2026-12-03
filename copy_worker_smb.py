@@ -25,7 +25,7 @@ from copy_worker_core import (
     _SMB_WORKERS, _SMB_TIMEOUT, _SMB_LS_INDEX_TIMEOUT, _SMB_FILE_SECS, _SMB_CHUNK, _SMB_MIN_BYTES_PER_SEC,
     _SHM_DIR, _smb_procs, _smb_procs_lock, _SMB_LINE_RE, _should_skip, _CACHE_MISS,
     _is_unreachable, _parse_smb, _q, _run_futures, _ensure_dir, _silent_unlink,
-    _parse_smb_mtime, _SMB_MTIME_TOLERANCE, _tmp_path
+    _parse_smb_mtime, _SMB_MTIME_TOLERANCE, _tmp_path, _SMB_STATUS_TOKEN_RE
 )
 
 
@@ -41,7 +41,7 @@ def _get_smb_credentials() -> tuple[str, "_SecurePw | None"]:
     return (u or ""), pw
 
 
-_SMB_STATUS_RE = re.compile(r"NT_STATUS_[A-Z0-9_]+")
+_SMB_PUT_DONE_RE = re.compile(r"^putting file (?P<local>.+) as (?P<remote>\\.+) \(\s*[\d.,]+ kb/s\)")
 _SMB_PROTO_RE = re.compile(
     r"protocol negotiation failed|NT_STATUS_INVALID_NETWORK_RESPONSE|NT_STATUS_NOT_SUPPORTED", re.I)
 _SMB_MKDIR_LINE_RE = re.compile(r"making remote directory|mkdir failed on directory|creating remote directory", re.I)
@@ -67,7 +67,7 @@ def _smb_output_problem(stdout: str, stderr: str) -> str:
             continue
         if _SMB_PLAIN_ERROR_RE.match(line.rstrip()):
             return line.strip()
-        m = _SMB_STATUS_RE.search(line)
+        m = _SMB_STATUS_TOKEN_RE.search(line)
         if not m:
             continue
         if m.group(0) == "NT_STATUS_OBJECT_NAME_COLLISION" and _SMB_MKDIR_LINE_RE.search(line):
@@ -320,7 +320,7 @@ class _SmbClient:
         proc, out, err = self._spawn(argv, input_data, timeout, wipe_fn=wipe_fn, cancel=cancel)
 
         failed = proc is None or proc.returncode != 0
-        if (failed and not force_relaxed and (cancel is None or not cancel.is_set())
+        if (failed and not force_relaxed and err != "timeout" and (cancel is None or not cancel.is_set())
                 and (_is_unreachable(err) or _SMB_PROTO_RE.search(err))):
 
             argv2, tmp_dir2, cred_path2 = self._argv_with_creds(relaxed_protocol=True)
@@ -340,23 +340,30 @@ class _SmbClient:
 
         return proc, out, err
 
-    def run(self, cmds: str, timeout: int, cancel: "threading.Event | None" = None) -> tuple[bool, str]:
+    def run_ex(self, cmds: str, timeout: int,
+               cancel: "threading.Event | None" = None) -> tuple[bool, str, str]:
         proc, out, err = self._run_with_creds(cmds, timeout, cancel=cancel)
         if proc is None:
-            return False, err
+            return False, err, ""
         if proc.returncode != 0:
-            return False, (err.strip() or _smb_output_problem(out, err) or f"exit {proc.returncode}")
+            return False, (err.strip() or _smb_output_problem(out, err) or f"exit {proc.returncode}"), out
         problem = _smb_output_problem(out, err)
-        return (False, problem) if problem else (True, "")
+        return (False, problem, out) if problem else (True, "", out)
 
-    def ls_index(self, base: str) -> "dict | None":
-        return self.ls_index_ex(base)[0]
+    def run(self, cmds: str, timeout: int, cancel: "threading.Event | None" = None) -> tuple[bool, str]:
+        ok, err, _out = self.run_ex(cmds, timeout, cancel)
+        return ok, err
 
     def ls_index_ex(self, base: str) -> "tuple[dict | None, str]":
         base = base.replace("\\", "/").rstrip("/")
         cmd = (f'recurse on\nprompt off\ncd "{_q(base)}"\nls\n' if base else "recurse on\nprompt off\nls\n")
         proc, stdout, stderr = self._run_with_creds(cmd, _SMB_LS_INDEX_TIMEOUT)
         if proc is None:
+            if stderr == "timeout":
+                logger.warning("SMB //%s/%s: listing of %r timed out after %ds - not treated as unreachable, "
+                               "so this is not reported as unreachable", self.host, self.share, base,
+                               _SMB_LS_INDEX_TIMEOUT)
+                return {}, tr("Directory listing timed out after {s} s", s=_SMB_LS_INDEX_TIMEOUT)
             return None, stderr
         if proc.returncode != 0 and _is_unreachable(stderr):
             return None, stderr
@@ -412,23 +419,7 @@ class _SmbClient:
         cmd = f'cd "/{_q(rpath)}"\nls\n' if rpath else "ls\n"
         return self._run_with_creds(cmd, _SMB_TIMEOUT)
 
-    def probe(self) -> str:
-        if self._user and self._pw:
-            ok, err = self.run("exit\n", _SMB_TIMEOUT)
-            if ok:
-                return "ok"
-            if _is_unreachable(err):
-                logger.warning("SMB unreachable //%s/%s: %s", self.host, self.share, err)
-                return "timeout"
-            if "NT_STATUS_BAD_NETWORK_NAME" in err.upper():
-                logger.warning("SMB share not found //%s/%s: %s", self.host, self.share, err)
-                return "share"
-            logger.warning("SMB auth failed //%s/%s: %s", self.host, self.share, err)
-            return "auth"
-        ok, err = _SmbClient(self.host, self.share, "", None, guest=True).run("exit\n", _SMB_TIMEOUT)
-        if ok:
-            return "guest"
-
+    def _classify_probe_error(self, err: str) -> str:
         if _is_unreachable(err):
             logger.warning("SMB unreachable //%s/%s: %s", self.host, self.share, err)
             return "timeout"
@@ -437,6 +428,13 @@ class _SmbClient:
             return "share"
         logger.warning("SMB auth failed //%s/%s: %s", self.host, self.share, err)
         return "auth"
+
+    def probe(self) -> str:
+        if self._user and self._pw:
+            ok, err = self.run("exit\n", _SMB_TIMEOUT)
+            return "ok" if ok else self._classify_probe_error(err)
+        ok, err = _SmbClient(self.host, self.share, "", None, guest=True).run("exit\n", _SMB_TIMEOUT)
+        return "guest" if ok else self._classify_probe_error(err)
 
 
 class _SmbScanner:
@@ -814,7 +812,10 @@ class _ShareProcessor:
             with self._ri_lock:
                 cached = self._ri_cache.get(key, _CACHE_MISS)
             if cached is _CACHE_MISS:
-                cached = self._client.ls_index(top)
+                cached, problem = self._client.ls_index_ex(top)
+                if cached is not None and problem:
+                    logger.warning("SMB remote index //%s/%s (top=%r) incomplete: %s",
+                                   self.host, self.share, top, problem)
                 if cached is None:
                     logger.warning("SMB remote index unreachable //%s/%s (top=%r)", self.host, self.share, top)
                     return None
@@ -867,8 +868,8 @@ class _ShareProcessor:
                 er_list.extend((self._job_src(j, is_get), "NT_STATUS_HOST_UNREACHABLE") for j in batch)
                 continue
 
-            ok, err = self._client.run(build_fn(batch), self._batch_timeout(batch, is_get=is_get),
-                                       cancel=self._cancel)
+            ok, err, out = self._client.run_ex(build_fn(batch), self._batch_timeout(batch, is_get=is_get),
+                                               cancel=self._cancel)
             if self._cancel.is_set():
                 break
             if ok:
@@ -889,6 +890,8 @@ class _ShareProcessor:
             else:
                 if is_get:
                     batch = self._salvage_downloads(batch, ok_list, er_list, started)
+                else:
+                    batch = self._salvage_uploads(batch, out, ok_list)
                 if len(batch) == 1:
                     er_list.append((self._job_src(batch[0], is_get), err))
                 elif batch:
@@ -900,6 +903,23 @@ class _ShareProcessor:
             for j in jobs:
                 _silent_unlink(j.tmp_path)
         return ok_list, er_list
+
+    def _salvage_uploads(self, batch: list, stdout: str, ok_list: list) -> list:
+        """Von smbclient als komplett gemeldete Uploads nicht erneut senden."""
+        done: set[str] = set()
+        for line in stdout.splitlines():
+            m = _SMB_PUT_DONE_RE.match(line.strip())
+            if m:
+                done.add(m.group("remote").replace("\\", "/").lstrip("/"))
+        if not done:
+            return batch
+        pending: list = []
+        for j in batch:
+            if j.remote_path.replace("\\", "/").lstrip("/") in done:
+                ok_list.append((j.src_url, self._remote_url(j.remote_path)))
+            else:
+                pending.append(j)
+        return pending
 
     def _salvage_downloads(self, batch: list, ok_list: list, er_list: list, started: float) -> list:
         pending: list = []
