@@ -115,7 +115,7 @@ def _notice(parent, title: str, text: str, icon: "QMessageBox.Icon" = QMessageBo
 
 
 class _FitLabel(QLabel):
-    def __init__(self, color: str, px: int, *, bold: bool = False, min_px: int = 8, mono: bool = True,
+    def __init__(self, color: str, px: int, *, bold: bool = False, min_px: int = 10, mono: bool = True,
                  align: Qt.AlignmentFlag = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                  worst: str = "") -> None:
         super().__init__()
@@ -307,7 +307,7 @@ class _EntryCell(QLabel):
         self.setWordWrap(False)
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-        self.setStyleSheet("background:transparent; border:none; padding:2px 0px;")
+        self.setStyleSheet("background:transparent; border:none; padding:2px 4px;")
         self.setFont(_make_font(px))
         self.setFixedHeight(_font_metrics(px, False, True).lineSpacing() * 2 + 6)
 
@@ -317,7 +317,7 @@ class _EntryCell(QLabel):
         self._refit()
 
     def _refit(self) -> None:
-        width = self.width()
+        width = self.width() - 8
         if width <= 8:
             return
         key = (self._title, self._counts, width)
@@ -326,16 +326,17 @@ class _EntryCell(QLabel):
         self._key = key
         t = self._t
         colors = (t["success"], t["warning"], t["deleted"], t["error"])
-        parts = [(f"{icon} {n:,}", color) for icon, n, color in zip(self._ICONS, self._counts, colors, strict=True) if n]
+        parts = [(f"{icon} {n:,}", color) for icon, n, color in zip(self._ICONS, self._counts, colors, strict=True) if
+                 n]
         plain = "  ".join(text for text, _c in parts)
-        px = _fit_px(plain, width, self._base, 8, mono=True) if plain else self._base
+        px = _fit_px(plain, width, self._base, 11, mono=True) if plain else self._base
         metrics = _font_metrics(px, False, True)
         self.setFont(_make_font(px))
         lines = self._title.split("<br>")
         title_html = "<br>".join(
             f"<span style='color:{t['text']};'>{html.escape(metrics.elidedText(line, Qt.TextElideMode.ElideRight, width))}</span>"
             for line in lines)
-        counts_html = "&nbsp; ".join(f"<span style='color:{c};'>{html.escape(text)}</span>" for text, c in parts)
+        counts_html = "  ".join(f"<span style='color:{c};'>{html.escape(text)}</span>" for text, c in parts)
         self.setText(f"{title_html}<br>{counts_html}")
         self.setFixedHeight(metrics.lineSpacing() * (len(lines) + 1) + 6)
         self.setToolTip(self._title.replace("<br>", "\n"))
@@ -522,9 +523,9 @@ class _ProgressStatCard:
 
 def _make_stat_card(color: "str | None", title: str, val: str = "0", size_title: int = 0, size_val: int = 0, bold_val: bool = True,
                     worst_val: str = "99,999") -> _ProgressStatCard:
-    t       = current_theme()
-    s_title = size_title or font_sz(3)
-    s_val   = size_val   or font_sz(10)
+    t = current_theme()
+    s_title = (size_title + 3) if size_title else font_sz(7)
+    s_val = (size_val + 4) if size_val else font_sz(15)
 
     frame = QFrame()
     border = f"border-left:4px solid {color};" if color else ""
@@ -535,10 +536,10 @@ def _make_stat_card(color: "str | None", title: str, val: str = "0", size_title:
     inner.setContentsMargins(14, 8, 14, 8)
     inner.setSpacing(2)
 
-    title_lbl = _FitLabel(t["text_dim"], s_title)
+    title_lbl = _FitLabel(t["text_dim"], s_title, min_px=11)
     title_lbl.setText(title)
 
-    val_lbl = _FitLabel(color or t["text"], s_val, bold=bold_val, align=Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignBottom,
+    val_lbl = _FitLabel(color or t["text"], s_val, bold=bold_val, min_px=12, align=Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignBottom,
                         worst=worst_val)
     val_lbl.setText(val)
 
@@ -549,7 +550,7 @@ def _make_stat_card(color: "str | None", title: str, val: str = "0", size_title:
     val_row.setContentsMargins(2, 0, 2, 0)
     val_row.addWidget(val_lbl, 5)
 
-    size_lbl = _FitLabel(color or t["text"], font_sz(8), align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom,
+    size_lbl = _FitLabel(color or t["text"], font_sz(10), min_px=11, align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom,
                          worst="999.9 GB")
     if color:
         size_lbl.setText("0 B")
@@ -587,12 +588,12 @@ class _SummaryWidget(QWidget):
         for i, weight in enumerate((4, 6, 4)):
             hdr.setColumnStretch(i, weight)
 
-        self.op_lbl = _FitLabel(t["accent"], font_sz(10), bold=True)
+        self.op_lbl = _FitLabel(t["accent"], font_sz(12), bold=True, min_px=12)
         self.op_lbl.setText("-")
 
-        self._status_badge = _StatusBadge(font_sz(8), t["bg2"])
+        self._status_badge = _StatusBadge(font_sz(10), t["bg2"])
 
-        self.total_lbl = _FitLabel(t["text"], font_sz(6), mono=False,
+        self.total_lbl = _FitLabel(t["text"], font_sz(8), mono=False, min_px=11,
                                    align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
                                    worst=tr("{total:,} files / {size}", total=9_999_999, size="999.9 GB"))
 
@@ -605,7 +606,7 @@ class _SummaryWidget(QWidget):
         for i in range(4):
             stats_lay.setColumnStretch(i, 1)
 
-        self.card_copied  = _make_stat_card(t["success"], tr("  Copied"),  "0")
+        self.card_copied  = _make_stat_card(t["success"], tr("\uf4bb  Copied"),  "0")
         self.card_skipped = _make_stat_card(t["warning"],  tr("↷ Skipped"), "0")
         self.card_deleted = _make_stat_card(t["deleted"],  tr("🗑 Deleted"), "0")
         self.card_errors  = _make_stat_card(t["error"],    tr("✗ Errors"),  "0")
@@ -622,19 +623,19 @@ class _SummaryWidget(QWidget):
         prog_lay.setSpacing(4)
 
         prog_hdr = QHBoxLayout()
-        self._prog_title = _FitLabel(t["text_dim"], font_sz(2))
+        self._prog_title = _FitLabel(t["text_dim"], font_sz(4), min_px=11)
         self._prog_title.setText(tr("Progress"))
         prog_hdr.addWidget(self._prog_title, 1)
 
-        self._prog_pct = _FitLabel(t["text"], font_sz(2), bold=True,
+        self._prog_pct = _FitLabel(t["text"], font_sz(4), bold=True, min_px=11,
                                    align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self._prog_pct.setFixedWidth(max(60, _font_metrics(font_sz(2), True, True).horizontalAdvance("100%") + 14))
+        self._prog_pct.setFixedWidth(max(64, _font_metrics(font_sz(4), True, True).horizontalAdvance("100%") + 14))
         self._prog_pct.setText("…")
         prog_hdr.addWidget(self._prog_pct, 0)
 
         self._progress_bar = _ContrastBar()
         self._progress_bar.set_busy()
-        self._progress_bar.apply_colors(t["pb_chunk"], t["pb_chunk2"], t["pb_bg"], t["accent"], t["pb_text"], font_sz(8))
+        self._progress_bar.apply_colors(t["pb_chunk"], t["pb_chunk2"], t["pb_bg"], t["accent"], t["pb_text"], font_sz(10))
 
         prog_lay.addLayout(prog_hdr)
         prog_lay.addWidget(self._progress_bar)
@@ -642,7 +643,7 @@ class _SummaryWidget(QWidget):
         metrics_lay = QHBoxLayout()
         metrics_lay.setSpacing(8)
 
-        _sz_title, _sz_val = font_sz(2), font_sz(10)
+        _sz_title, _sz_val = font_sz(5), font_sz(13)
         _speed_worst = max(
             (tr("{rate:.1f} MB/s", rate=999.9), tr("{rate:,.1f} files/s", rate=999.9), tr("1 file/{s:.1f}s", s=99.9), "999.9 KB/s"),
             key=lambda x: _font_metrics(_sz_val, True, True).horizontalAdvance(x))
@@ -663,7 +664,7 @@ class _SummaryWidget(QWidget):
         rate_lay.setContentsMargins(16, 8, 16, 8)
         rate_lay.setSpacing(4)
 
-        bd_lbl = _FitLabel(t["text_dim"], font_sz(2))
+        bd_lbl = _FitLabel(t["text_dim"], font_sz(4), min_px=11)
         bd_lbl.setText(tr("File breakdown"))
         rate_lay.addWidget(bd_lbl)
 
@@ -672,7 +673,7 @@ class _SummaryWidget(QWidget):
         legend_row = QHBoxLayout()
         legend_row.setSpacing(20)
         for key, text in (("success", tr("Copied")), ("warning", tr("Skipped")), ("deleted", tr("Deleted")), ("error", tr("Errors"))):
-            legend_row.addWidget(_LegendItem(t[key], text, font_sz(), t["text"]), 1)
+            legend_row.addWidget(_LegendItem(t[key], text, font_sz(2), t["text"]), 1)
 
         rate_lay.addWidget(self._seg_bar)
         rate_lay.addLayout(legend_row)
@@ -684,7 +685,7 @@ class _SummaryWidget(QWidget):
         entry_lay = QVBoxLayout(self._entry_card)
         entry_lay.setContentsMargins(12, 6, 12, 6)
         entry_lay.setSpacing(3)
-        entries_title = _FitLabel(t["text_dim"], font_sz(2))
+        entries_title = _FitLabel(t["text_dim"], font_sz(4), min_px=11)
         entries_title.setText(tr("Entries processed"))
         entry_lay.addWidget(entries_title)
 
@@ -813,13 +814,13 @@ class _SummaryWidget(QWidget):
 
     def _refresh_entry_labels(self) -> None:
         rebuild = self._recalculate_grid()
-        cols    = self._entry_grid_cols
+        cols = self._entry_grid_cols
         labels: dict[str, _EntryCell] = self._entry_row_labels
 
         for title, (ok, skip, err, deleted) in self._entry_results.items():
             lbl = labels.get(title)
             if lbl is None:
-                lbl = _EntryCell(self._t, font_sz(-2))
+                lbl = _EntryCell(self._t, font_sz(3))
                 labels[title] = lbl
                 rebuild = True
             lbl.set_data(title, (ok, skip, deleted, err))
