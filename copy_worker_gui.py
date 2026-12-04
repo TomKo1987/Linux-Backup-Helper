@@ -372,7 +372,7 @@ class _ContrastBar(QWidget):
         self._c1, self._c2, self._track, self._border = QColor(c1), QColor(c2), QColor(track), QColor(border)
         self._text = QColor(text)
         self._px = max(9, size)
-        self.setFixedHeight(max(46, self._px * 2 + 4))
+        self.setFixedHeight(max(40, self._px * 2 + 14))
         self.updateGeometry()
         self.update()
 
@@ -525,7 +525,7 @@ def _make_stat_card(color: "str | None", title: str, val: str = "0", size_title:
                     worst_val: str = "99,999") -> _ProgressStatCard:
     t = current_theme()
     s_title = (size_title + 3) if size_title else font_sz(7)
-    s_val = (size_val + 4) if size_val else font_sz(15)
+    s_val = (size_val + 4) if size_val else font_sz(20)
 
     frame = QFrame()
     border = f"border-left:4px solid {color};" if color else ""
@@ -548,13 +548,13 @@ def _make_stat_card(color: "str | None", title: str, val: str = "0", size_title:
     val_row = QHBoxLayout()
     val_row.setSpacing(8)
     val_row.setContentsMargins(2, 0, 2, 0)
-    val_row.addWidget(val_lbl, 5)
+    val_row.addWidget(val_lbl, 1)
 
-    size_lbl = _FitLabel(color or t["text"], font_sz(10), min_px=11, align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom,
+    size_lbl = _FitLabel(color or t["text"], font_sz(13), min_px=11, align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom,
                          worst="999.9 GB")
     if color:
         size_lbl.setText("0 B")
-        val_row.addWidget(size_lbl, 6)
+        val_row.addWidget(size_lbl, 1)
     else:
         size_lbl.hide()
 
@@ -630,12 +630,13 @@ class _SummaryWidget(QWidget):
         self._prog_pct = _FitLabel(t["text"], font_sz(4), bold=True, min_px=11,
                                    align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self._prog_pct.setFixedWidth(max(64, _font_metrics(font_sz(4), True, True).horizontalAdvance("100%") + 14))
+        self._prog_pct.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self._prog_pct.setText("…")
         prog_hdr.addWidget(self._prog_pct, 0)
 
         self._progress_bar = _ContrastBar()
         self._progress_bar.set_busy()
-        self._progress_bar.apply_colors(t["pb_chunk"], t["pb_chunk2"], t["pb_bg"], t["accent"], t["pb_text"], font_sz(10))
+        self._progress_bar.apply_colors(t["pb_chunk"], t["pb_chunk2"], t["pb_bg"], t["accent"], t["pb_text"], font_sz(3))
 
         prog_lay.addLayout(prog_hdr)
         prog_lay.addWidget(self._progress_bar)
@@ -643,7 +644,7 @@ class _SummaryWidget(QWidget):
         metrics_lay = QHBoxLayout()
         metrics_lay.setSpacing(8)
 
-        _sz_title, _sz_val = font_sz(5), font_sz(13)
+        _sz_title, _sz_val = font_sz(5), font_sz(18)
         _speed_worst = max(
             (tr("{rate:.1f} MB/s", rate=999.9), tr("{rate:,.1f} files/s", rate=999.9), tr("1 file/{s:.1f}s", s=99.9), "999.9 KB/s"),
             key=lambda x: _font_metrics(_sz_val, True, True).horizontalAdvance(x))
