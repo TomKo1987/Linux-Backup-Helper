@@ -125,11 +125,11 @@ class _FitLabel(QLabel):
         self._bold = bold
         self._mono = mono
         self._worst = worst
+        self._color = color
         self._cur_px = 0
         self._last_key: "tuple[str, int] | None" = None
         self.setAlignment(align)
         self.setTextFormat(Qt.TextFormat.PlainText)
-        self.setStyleSheet(f"color:{color}; background:transparent; border:none; padding:0px;")
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.setFixedHeight(_font_metrics(self._base, bold, mono).height() + 4)
         self._apply_px(self._base)
@@ -138,6 +138,10 @@ class _FitLabel(QLabel):
         if px != self._cur_px:
             self._cur_px = px
             self.setFont(_make_font(px, bold=self._bold, mono=self._mono))
+            self.setStyleSheet(
+                f'color:{self._color}; background:transparent; border:none; padding:0px; '
+                f'font-family:"{_ui_family(self._mono)}"; font-size:{px}px; '
+                f'font-weight:{"bold" if self._bold else "normal"};')
 
     def setText(self, a0: "str | None") -> None:
         self._full = a0 or ""
@@ -172,8 +176,14 @@ class _FitButton(QPushButton):
         self._texts = [text]
         self._base = base_px or font_sz()
         self._cur_px = 0
+        self._style = ""
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.setFixedHeight(height)
+
+    def setStyleSheet(self, stylesheet: "str | None") -> None:
+        self._style = stylesheet or ""
+        self._cur_px = 0
+        self._refit()
 
     def add_alternate(self, text: str) -> None:
         if text not in self._texts:
@@ -189,6 +199,7 @@ class _FitButton(QPushButton):
         if px != self._cur_px:
             self._cur_px = px
             self.setFont(_make_font(px, mono=False))
+            super().setStyleSheet(f"{self._style} QPushButton {{ font-size:{px}px; }}")
 
     def resizeEvent(self, a0: QResizeEvent | None) -> None:
         super().resizeEvent(a0)
@@ -282,7 +293,7 @@ class _LegendItem(QWidget):
         lay.setContentsMargins(0, 0, 0, 0)
         lay.setSpacing(6)
         dot = QLabel("\u25a0")
-        dot.setStyleSheet(f"color:{color}; background:transparent; border:none; padding:0px;")
+        dot.setStyleSheet(f"color:{color}; background:transparent; border:none; padding:0px; font-size:{px}px;")
         dot.setFont(_make_font(px, mono=True))
         dot.setFixedWidth(_font_metrics(px, False, True).horizontalAdvance("\u25a0") + 2)
         label = _FitLabel(text_color, px)
@@ -293,23 +304,23 @@ class _LegendItem(QWidget):
         self.setFixedHeight(label.height())
 
 
-class _EntryCell(QLabel):
+class _EntryCell(QWidget):
     _ICONS = ("\uf4bb", "\u21b7", "\U0001f5d1", "\u2717")
+    _ICON_SCALE = 0.8
+    _PAD_X = 4
+    _PAD_Y = 2
 
     def __init__(self, theme: dict, px: int) -> None:
         super().__init__()
         self._t = theme
         self._base = px
+        self._px = px
         self._title = ""
         self._counts: tuple[int, int, int, int] = (0, 0, 0, 0)
         self._key: "tuple | None" = None
-        self.setTextFormat(Qt.TextFormat.RichText)
-        self.setWordWrap(False)
+        self._lines: list[str] = []
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        self.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-        self.setStyleSheet("background:transparent; border:none; padding:2px 4px;")
-        self.setFont(_make_font(px))
-        self.setFixedHeight(_font_metrics(px, False, True).lineSpacing() * 2 + 6)
+        self.setFixedHeight(_font_metrics(px, False, True).lineSpacing() * 2 + 2 * self._PAD_Y + 2)
 
     def set_data(self, title: str, counts: "tuple[int, int, int, int]") -> None:
         self._title = title
@@ -317,29 +328,53 @@ class _EntryCell(QLabel):
         self._refit()
 
     def _refit(self) -> None:
-        width = self.width() - 8
+        width = self.width() - 2 * self._PAD_X
         if width <= 8:
             return
         key = (self._title, self._counts, width)
         if key == self._key:
             return
         self._key = key
-        t = self._t
-        colors = (t["success"], t["warning"], t["deleted"], t["error"])
-        parts = [(f"{icon} {n:,}", color) for icon, n, color in zip(self._ICONS, self._counts, colors, strict=True) if
-                 n]
-        plain = "  ".join(text for text, _c in parts)
-        px = _fit_px(plain, width, self._base, 11, mono=True) if plain else self._base
-        metrics = _font_metrics(px, False, True)
-        self.setFont(_make_font(px))
-        lines = self._title.split("<br>")
-        title_html = "<br>".join(
-            f"<span style='color:{t['text']};'>{html.escape(metrics.elidedText(line, Qt.TextElideMode.ElideRight, width))}</span>"
-            for line in lines)
-        counts_html = "  ".join(f"<span style='color:{c};'>{html.escape(text)}</span>" for text, c in parts)
-        self.setText(f"{title_html}<br>{counts_html}")
-        self.setFixedHeight(metrics.lineSpacing() * (len(lines) + 1) + 6)
+        plain = "  ".join(f"{icon} {n:,}" for icon, n in zip(self._ICONS, self._counts, strict=True) if n)
+        self._px = _fit_px(plain, width, self._base, 11, mono=True) if plain else self._base
+        metrics = _font_metrics(self._px, False, True)
+        self._lines = [metrics.elidedText(line, Qt.TextElideMode.ElideRight, width) for line in self._title.split("<br>")]
+        self.setFixedHeight(metrics.lineSpacing() * (len(self._lines) + 1) + 2 * self._PAD_Y + 2)
         self.setToolTip(self._title.replace("<br>", "\n"))
+        self.update()
+
+    def paintEvent(self, a0) -> None:
+        painter = QPainter(self)
+        painter.setRenderHints(QPainter.RenderHint.Antialiasing | QPainter.RenderHint.TextAntialiasing)
+        t = self._t
+        font = _make_font(self._px)
+        metrics = _font_metrics(self._px, False, True)
+        painter.setFont(font)
+        painter.setPen(QColor(t["text"]))
+        x0 = self._PAD_X
+        y = self._PAD_Y + metrics.ascent()
+        for line in self._lines:
+            painter.drawText(x0, y, line)
+            y += metrics.lineSpacing()
+        icon_font = _make_font(max(8, round(self._px * self._ICON_SCALE)))
+        icon_metrics = QFontMetrics(icon_font)
+        gap = metrics.horizontalAdvance("  ")
+        x = x0
+        colors = (t["success"], t["warning"], t["deleted"], t["error"])
+        for icon, n, color in zip(self._ICONS, self._counts, colors, strict=True):
+            if not n:
+                continue
+            painter.setPen(QColor(color))
+            painter.setFont(icon_font)
+            ink = icon_metrics.boundingRect(icon)
+            x += max(0, -ink.left())
+            painter.drawText(x, y, icon)
+            x += max(icon_metrics.horizontalAdvance(icon), ink.right() + 1) + metrics.horizontalAdvance(" ")
+            painter.setFont(font)
+            text = f"{n:,}"
+            painter.drawText(x, y, text)
+            x += metrics.horizontalAdvance(text) + gap
+        painter.end()
 
     def resizeEvent(self, a0: QResizeEvent | None) -> None:
         super().resizeEvent(a0)
@@ -365,14 +400,14 @@ class _ContrastBar(QWidget):
         self._timer = QTimer(self)
         self._timer.setInterval(self._FRAME_MS)
         self._timer.timeout.connect(self._step)
-        self.setFixedHeight(46)
+        self.setFixedHeight(30)
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
 
     def apply_colors(self, c1: str, c2: str, track: str, border: str, text: str, size: int) -> None:
         self._c1, self._c2, self._track, self._border = QColor(c1), QColor(c2), QColor(track), QColor(border)
         self._text = QColor(text)
         self._px = max(9, size)
-        self.setFixedHeight(max(40, self._px * 2 + 14))
+        self.setFixedHeight(max(26, self._px + 14))
         self.updateGeometry()
         self.update()
 
@@ -524,8 +559,8 @@ class _ProgressStatCard:
 def _make_stat_card(color: "str | None", title: str, val: str = "0", size_title: int = 0, size_val: int = 0, bold_val: bool = True,
                     worst_val: str = "99,999") -> _ProgressStatCard:
     t = current_theme()
-    s_title = (size_title + 3) if size_title else font_sz(7)
-    s_val = (size_val + 4) if size_val else font_sz(20)
+    s_title = size_title or font_sz(7)
+    s_val = size_val or font_sz(20)
 
     frame = QFrame()
     border = f"border-left:4px solid {color};" if color else ""
@@ -550,7 +585,7 @@ def _make_stat_card(color: "str | None", title: str, val: str = "0", size_title:
     val_row.setContentsMargins(2, 0, 2, 0)
     val_row.addWidget(val_lbl, 1)
 
-    size_lbl = _FitLabel(color or t["text"], font_sz(13), min_px=11, align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom,
+    size_lbl = _FitLabel(color or t["text"], font_sz(2), min_px=11, align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom,
                          worst="999.9 GB")
     if color:
         size_lbl.setText("0 B")
@@ -588,12 +623,12 @@ class _SummaryWidget(QWidget):
         for i, weight in enumerate((4, 6, 4)):
             hdr.setColumnStretch(i, weight)
 
-        self.op_lbl = _FitLabel(t["accent"], font_sz(12), bold=True, min_px=12)
+        self.op_lbl = _FitLabel(t["accent"], font_sz(2), bold=True, min_px=12)
         self.op_lbl.setText("-")
 
         self._status_badge = _StatusBadge(font_sz(10), t["bg2"])
 
-        self.total_lbl = _FitLabel(t["text"], font_sz(8), mono=False, min_px=11,
+        self.total_lbl = _FitLabel(t["text"], font_sz(), mono=False, min_px=11,
                                    align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
                                    worst=tr("{total:,} files / {size}", total=9_999_999, size="999.9 GB"))
 
@@ -606,10 +641,10 @@ class _SummaryWidget(QWidget):
         for i in range(4):
             stats_lay.setColumnStretch(i, 1)
 
-        self.card_copied  = _make_stat_card(t["success"], tr("\uf4bb  Copied"),  "0")
-        self.card_skipped = _make_stat_card(t["warning"],  tr("↷ Skipped"), "0")
-        self.card_deleted = _make_stat_card(t["deleted"],  tr("🗑 Deleted"), "0")
-        self.card_errors  = _make_stat_card(t["error"],    tr("✗ Errors"),  "0")
+        self.card_copied  = _make_stat_card(t["success"], tr("\uf4bb  Copied"),  "0", font_sz(2), font_sz(14))
+        self.card_skipped = _make_stat_card(t["warning"],  tr("↷ Skipped"), "0", font_sz(2), font_sz(14))
+        self.card_deleted = _make_stat_card(t["deleted"],  tr("🗑 Deleted"), "0", font_sz(2), font_sz(14))
+        self.card_errors  = _make_stat_card(t["error"],    tr("✗ Errors"),  "0", font_sz(2), font_sz(14))
 
         for col, card in enumerate((self.card_copied, self.card_skipped, self.card_deleted, self.card_errors)):
             stats_lay.addWidget(card.frame, 0, col)
@@ -623,20 +658,20 @@ class _SummaryWidget(QWidget):
         prog_lay.setSpacing(4)
 
         prog_hdr = QHBoxLayout()
-        self._prog_title = _FitLabel(t["text_dim"], font_sz(4), min_px=11)
+        self._prog_title = _FitLabel(t["text_dim"], font_sz(), min_px=11)
         self._prog_title.setText(tr("Progress"))
         prog_hdr.addWidget(self._prog_title, 1)
 
-        self._prog_pct = _FitLabel(t["text"], font_sz(4), bold=True, min_px=11,
+        self._prog_pct = _FitLabel(t["text"], font_sz(), bold=True, min_px=11,
                                    align=Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
-        self._prog_pct.setFixedWidth(max(64, _font_metrics(font_sz(4), True, True).horizontalAdvance("100%") + 14))
+        self._prog_pct.setFixedWidth(max(64, _font_metrics(font_sz(), True, True).horizontalAdvance("100%") + 14))
         self._prog_pct.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self._prog_pct.setText("…")
         prog_hdr.addWidget(self._prog_pct, 0)
 
         self._progress_bar = _ContrastBar()
         self._progress_bar.set_busy()
-        self._progress_bar.apply_colors(t["pb_chunk"], t["pb_chunk2"], t["pb_bg"], t["accent"], t["pb_text"], font_sz(3))
+        self._progress_bar.apply_colors(t["pb_chunk"], t["pb_chunk2"], t["pb_bg"], t["accent"], t["pb_text"], font_sz(1))
 
         prog_lay.addLayout(prog_hdr)
         prog_lay.addWidget(self._progress_bar)
@@ -644,7 +679,7 @@ class _SummaryWidget(QWidget):
         metrics_lay = QHBoxLayout()
         metrics_lay.setSpacing(8)
 
-        _sz_title, _sz_val = font_sz(5), font_sz(18)
+        _sz_title, _sz_val = font_sz(2), font_sz(14)
         _speed_worst = max(
             (tr("{rate:.1f} MB/s", rate=999.9), tr("{rate:,.1f} files/s", rate=999.9), tr("1 file/{s:.1f}s", s=99.9), "999.9 KB/s"),
             key=lambda x: _font_metrics(_sz_val, True, True).horizontalAdvance(x))
@@ -665,7 +700,7 @@ class _SummaryWidget(QWidget):
         rate_lay.setContentsMargins(16, 8, 16, 8)
         rate_lay.setSpacing(4)
 
-        bd_lbl = _FitLabel(t["text_dim"], font_sz(4), min_px=11)
+        bd_lbl = _FitLabel(t["text_dim"], font_sz(), min_px=11)
         bd_lbl.setText(tr("File breakdown"))
         rate_lay.addWidget(bd_lbl)
 
@@ -674,7 +709,7 @@ class _SummaryWidget(QWidget):
         legend_row = QHBoxLayout()
         legend_row.setSpacing(20)
         for key, text in (("success", tr("Copied")), ("warning", tr("Skipped")), ("deleted", tr("Deleted")), ("error", tr("Errors"))):
-            legend_row.addWidget(_LegendItem(t[key], text, font_sz(2), t["text"]), 1)
+            legend_row.addWidget(_LegendItem(t[key], text, font_sz(), t["text"]), 1)
 
         rate_lay.addWidget(self._seg_bar)
         rate_lay.addLayout(legend_row)
@@ -686,7 +721,7 @@ class _SummaryWidget(QWidget):
         entry_lay = QVBoxLayout(self._entry_card)
         entry_lay.setContentsMargins(12, 6, 12, 6)
         entry_lay.setSpacing(3)
-        entries_title = _FitLabel(t["text_dim"], font_sz(4), min_px=11)
+        entries_title = _FitLabel(t["text_dim"], font_sz(), min_px=11)
         entries_title.setText(tr("Entries processed"))
         entry_lay.addWidget(entries_title)
 
@@ -821,7 +856,7 @@ class _SummaryWidget(QWidget):
         for title, (ok, skip, err, deleted) in self._entry_results.items():
             lbl = labels.get(title)
             if lbl is None:
-                lbl = _EntryCell(self._t, font_sz(3))
+                lbl = _EntryCell(self._t, font_sz())
                 labels[title] = lbl
                 rebuild = True
             lbl.set_data(title, (ok, skip, deleted, err))
@@ -1334,7 +1369,7 @@ class CopyDialog(_StandardKeysMixin, QDialog):
         tab_h = _font_metrics(base_px, False, False).height() + 20
         self.tabs.setStyleSheet(
             f"QTabWidget::pane {{border: none}} "
-            f"QTabBar::tab {{min-width: {tab_w}px; max-width: {tab_w}px; height: {tab_h}px; padding: 0px;}}"
+            f"QTabBar::tab {{min-width: {tab_w}px; max-width: {tab_w}px; height: {tab_h}px; padding: 0px; font-size: {px}px;}}"
             f"QTabBar::tab:selected {{background: {t['bg3']}; border-bottom: 2px solid {t['accent']}}}")
         self.tabs.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Expanding)
 
