@@ -1,3 +1,4 @@
+import contextlib
 import html
 import re
 import threading
@@ -5,6 +6,7 @@ import time
 from collections import deque
 from dataclasses import dataclass
 from functools import lru_cache
+from typing import ClassVar
 
 from PyQt6.QtCore import Qt, QElapsedTimer, QRectF, QTimer, pyqtSignal
 from PyQt6.QtGui import (
@@ -78,16 +80,21 @@ def _ui_family(mono: bool) -> str:
     return QApplication.font().family()
 
 
-def _make_font(px: int, *, bold: bool = False, mono: bool = True) -> QFont:
+@lru_cache(maxsize=512)
+def _cached_font(px: int, bold: bool, mono: bool) -> QFont:
     font = QFont(_ui_family(mono))
     font.setPixelSize(max(1, px))
     font.setBold(bold)
     return font
 
 
+def _make_font(px: int, *, bold: bool = False, mono: bool = True) -> QFont:
+    return QFont(_cached_font(px, bold, mono))
+
+
 @lru_cache(maxsize=512)
 def _font_metrics(px: int, bold: bool, mono: bool) -> QFontMetrics:
-    return QFontMetrics(_make_font(px, bold=bold, mono=mono))
+    return QFontMetrics(_cached_font(px, bold, mono))
 
 
 def _fit_px(text: str, width: int, base_px: int, min_px: int, *, bold: bool = False, mono: bool = True) -> int:
@@ -127,7 +134,7 @@ class _FitLabel(QLabel):
         self._worst = worst
         self._color = color
         self._cur_px = 0
-        self._last_key: "tuple[str, int] | None" = None
+        self._last_key: tuple[str, int] | None = None
         self.setAlignment(align)
         self.setTextFormat(Qt.TextFormat.PlainText)
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
@@ -317,7 +324,7 @@ class _EntryCell(QWidget):
         self._px = px
         self._title = ""
         self._counts: tuple[int, int, int, int] = (0, 0, 0, 0)
-        self._key: "tuple | None" = None
+        self._key: tuple | None = None
         self._lines: list[str] = []
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         self.setFixedHeight(_font_metrics(px, False, True).lineSpacing() * 2 + 2 * self._PAD_Y + 2)
@@ -356,8 +363,9 @@ class _EntryCell(QWidget):
         for line in self._lines:
             painter.drawText(x0, y, line)
             y += metrics.lineSpacing()
-        icon_font = _make_font(max(8, round(self._px * self._ICON_SCALE)))
-        icon_metrics = QFontMetrics(icon_font)
+        icon_px = max(8, round(self._px * self._ICON_SCALE))
+        icon_font = _make_font(icon_px)
+        icon_metrics = _font_metrics(icon_px, False, True)
         gap = metrics.horizontalAdvance("  ")
         x = x0
         colors = (t["success"], t["warning"], t["deleted"], t["error"])
@@ -382,7 +390,7 @@ class _EntryCell(QWidget):
 
 
 class _ContrastBar(QWidget):
-    _FRAME_MS = 16
+    _FRAME_MS = 33
 
     def __init__(self) -> None:
         super().__init__()
@@ -397,6 +405,8 @@ class _ContrastBar(QWidget):
         self._target = 0.0
         self._shown = 0.0
         self._phase = 0.0
+        self._fit_key: tuple[str, int, int] | None = None
+        self._fit_val: tuple[QFont, str] | None = None
         self._timer = QTimer(self)
         self._timer.setInterval(self._FRAME_MS)
         self._timer.timeout.connect(self._step)
@@ -455,14 +465,14 @@ class _ContrastBar(QWidget):
             self._timer.stop()
             return
         if self._mode == "busy":
-            self._phase = (self._phase + 0.0022) % 1.0
+            self._phase = (self._phase + 0.0045) % 1.0
         elif self._mode == "range":
             diff = self._target - self._shown
             if abs(diff) < 0.0004:
                 self._shown = self._target
                 self._timer.stop()
             else:
-                self._shown += diff * 0.06
+                self._shown += diff * 0.115
         else:
             self._timer.stop()
         self.update()
@@ -511,9 +521,11 @@ class _ContrastBar(QWidget):
             self._paint_text(painter, rect, track, fill, fill_rect)
         painter.end()
 
-    def _paint_text(self, painter: QPainter, rect: QRectF, track: QPainterPath, fill: QPainterPath, fill_rect: QRectF) -> None:
-        text_rect = rect.adjusted(12, 0, -12, 0)
-        avail = max(1, int(text_rect.width()))
+    def _fitted_label(self, avail: int) -> "tuple[QFont, str]":
+        key = (self._label, avail, self._px)
+        cached = self._fit_val
+        if key == self._fit_key and cached is not None:
+            return cached
         font = self._label_font()
         if QFontMetrics(font).horizontalAdvance(self._label) > avail:
             lo, hi = 8, self._px
@@ -525,6 +537,15 @@ class _ContrastBar(QWidget):
                     hi = mid - 1
             font = self._label_font(lo)
         label = QFontMetrics(font).elidedText(self._label, Qt.TextElideMode.ElideRight, avail)
+        result = (font, label)
+        self._fit_key = key
+        self._fit_val = result
+        return result
+
+    def _paint_text(self, painter: QPainter, rect: QRectF, track: QPainterPath, fill: QPainterPath, fill_rect: QRectF) -> None:
+        text_rect = rect.adjusted(12, 0, -12, 0)
+        avail = max(1, int(text_rect.width()))
+        font, label = self._fitted_label(avail)
         painter.setFont(font)
         flags = int(Qt.AlignmentFlag.AlignCenter)
         track_col = _pick_text(self._text, self._track)
@@ -770,7 +791,7 @@ class _SummaryWidget(QWidget):
             tr("{total:,} files / {size}", total=view.files_total, size=_format_unit(size_total))
             if view.files_total > 0 else "")
         self._update_progress(view, title, bar_text, finished)
-        self._update_segments(copied, skipped, deleted, errors)
+        self._seg_bar.set_counts((copied, skipped, deleted, errors))
         self._update_timing(view, elapsed_s, size_copied, finished, cancelled)
 
     def on_entry_status(self, title: str, ok: int, skip: int, err: int, deleted: int = 0) -> None:
@@ -800,9 +821,6 @@ class _SummaryWidget(QWidget):
             bar.set_busy()
             self._prog_pct.setText("…")
         bar.set_label(bar_text)
-
-    def _update_segments(self, copied: int, skipped: int, deleted: int, errors: int) -> None:
-        self._seg_bar.set_counts((copied, skipped, deleted, errors))
 
     def _update_timing(self, view: ProgressView, elapsed_s: int, size_copied: int, finished: bool, cancelled: bool) -> None:
         speed_str = "---"
@@ -907,6 +925,7 @@ class _LogWidget(QWidget):
         self._truncated     = False
         self._dirty         = False
         self._last_rendered = ""
+        self._rendered_count = 0
         self._search_cache: dict[str, list[str]] = {}
         self._sorted_ready.connect(self._apply_sorted)
 
@@ -1068,13 +1087,18 @@ class _LogWidget(QWidget):
         self._update_nav()
 
     def refresh_live(self) -> None:
-        if self._dirty and not self._finalized and self.isVisible():
-            self._dirty = False
-            self._render()
+        if not self._dirty or self._finalized or not self.isVisible():
+            return
+        self._dirty = False
+        start = self._page * self._PAGE
+        if min(self._PAGE, len(self._filtered) - start) != self._rendered_count:
+            self._render_page()
+        self._update_nav()
 
     def _render_page(self) -> None:
         start = self._page * self._PAGE
         chunk = self._filtered[start: start + self._PAGE]
+        self._rendered_count = len(chunk)
         parts = [self._html_prefix]
 
         for i, item in enumerate(chunk):
@@ -1149,10 +1173,8 @@ class _LogWidget(QWidget):
                 sorted_lower = list(sorted_lower_t)
             else:
                 sorted_items, sorted_lower = [], []
-            try:
+            with contextlib.suppress(RuntimeError):
                 self._sorted_ready.emit(sorted_items, sorted_lower)
-            except RuntimeError:
-                pass
 
         threading.Thread(target=_bg_sort, daemon=True).start()
 
@@ -1182,9 +1204,8 @@ class _LogWidget(QWidget):
         return [int(t) if (i & 1) else t.lower() for i, t in enumerate(_LogWidget._NATURAL_SORT_RE.split(s))]
 
 
-
 class CopyDialog(_StandardKeysMixin, QDialog):
-    active_workers: "set[CopyWorker]" = set()
+    active_workers: ClassVar["set[CopyWorker]"] = set()
 
     def __init__(self, parent, tasks, operation: str, *,
                  op_kind: "str | None" = None, headless: bool = False,
@@ -1244,6 +1265,7 @@ class CopyDialog(_StandardKeysMixin, QDialog):
         self.setFixedSize(win_w, win_h)
 
         _font_metrics.cache_clear()
+        _cached_font.cache_clear()
         self._operation = operation
         self._op_text = tr(operation)
         self.worker     = CopyWorker(tasks, prepare=advanced, is_restore=is_restore, interactive=not self._headless)
@@ -1255,7 +1277,7 @@ class CopyDialog(_StandardKeysMixin, QDialog):
         self._final_title = ""
         self._tick_count = 0
         self._model = ProgressModel()
-        self._last_status: "tuple | None" = None
+        self._last_status: tuple | None = None
         self._last_tab_counts: tuple[int, int, int, int] = (-1, -1, -1, -1)
         self._pending_ok = deque()
         self._pending_sk = deque()
@@ -1316,8 +1338,6 @@ class CopyDialog(_StandardKeysMixin, QDialog):
             f"QPushButton:hover {{background: {t['bg2']}; border-color: {t['accent']}; color: {t['highlight']};}}"
             f"QPushButton:focus {{border-color: {t['accent']}; color: {t['highlight']}; outline: none;}}"
             f"QPushButton:pressed {{background: {t['bg']}; border-color: {t['accent2']}; color: {t['accent2']};}}")
-        self._cancel_connected = True
-        self._accept_connected = False
         self.cancel_btn.clicked.connect(self._request_cancel)
 
         layout = QVBoxLayout(self)
@@ -1650,11 +1670,11 @@ class CopyDialog(_StandardKeysMixin, QDialog):
             return
         self._enqueue(self._pending_ok, self._w_copied, [(s, d) for s, d, _sz in ok])
         skipped_items = []
-        for s, r, _sz in sk:
-            if _NF_MARK in r:
-                r, _, nf_title = r.partition(_NF_MARK)
+        for s, reason, _sz in sk:
+            shown, mark, nf_title = reason.partition(_NF_MARK)
+            if mark:
                 self._not_found_paths.append((apply_replacements(s), nf_title))
-            skipped_items.append((s, r))
+            skipped_items.append((s, shown))
         self._enqueue(self._pending_sk, self._w_skipped, skipped_items)
         self._enqueue(self._pending_de, self._w_deleted, [(p, r) for p, r, _sz in de])
         self._enqueue(self._pending_er, self._w_errors, [(s, m) for s, m, _sz in er])
@@ -1691,23 +1711,12 @@ class CopyDialog(_StandardKeysMixin, QDialog):
         self._render_progress(snap, finished=True, cancelled=cancelled)
         self._update_tab_labels()
 
-        if self._cancel_connected and self.worker is not None:
-            try:
-                self.cancel_btn.clicked.disconnect(self._request_cancel)
-            except (RuntimeError, TypeError):
-                pass
-            self._cancel_connected = False
-
-        if self._accept_connected:
-            try:
-                self.cancel_btn.clicked.disconnect(self.accept)
-            except (RuntimeError, TypeError):
-                pass
+        with contextlib.suppress(RuntimeError, TypeError):
+            self.cancel_btn.clicked.disconnect(self._request_cancel)
 
         self.cancel_btn.setEnabled(True)
         self.cancel_btn.clicked.connect(self.accept)
         self.cancel_btn.setText(tr("Close"))
-        self._accept_connected = True
 
         if not self.isActiveWindow() and not cancelled:
             disp_err = self._display_errors

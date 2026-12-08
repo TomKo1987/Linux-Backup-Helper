@@ -1,7 +1,9 @@
 import concurrent.futures
+import contextlib
 import ctypes
 import errno
 import os
+import platform
 import re
 import shutil
 import stat
@@ -43,28 +45,31 @@ _MIN_FREE        = 500 * 1024 * 1024
 _HDD_WORKERS     = 2
 
 
+_SCALE_STEPS: tuple[tuple[int, tuple[int, int, int]], ...] = (
+    (100_000, (2048, 20_000, 1024)),
+    (50_000, (1024, 10_000, 512)),
+    (10_000, (512, 5_000, 256)),
+    (2_000, (256, 2_500, 128)),
+)
+
+
 def _scale_params(total: int) -> tuple[int, int, int]:
-    if total >= 100_000: return 2048, 20_000, 1024
-    if total >=  50_000: return 1024, 10_000,  512
-    if total >=  10_000: return  512,  5_000,  256
-    if total >=   2_000: return  256,  2_500,  128
+    for threshold, params in _SCALE_STEPS:
+        if total >= threshold:
+            return params
     return _LOCAL_BATCH, _FLUSH_THRESH, _SCAN_PIPE_BATCH
 
 
 _RSYNC_DELETE_RE = re.compile(r"^deleting\s+(.+)$")
 _TMP_NAME_RE = re.compile(r"\.\d+\.\d+(?:\.lnk|\.smb)?\.part\Z")
 
-# Nur fluechtige Sperr-/Cache-/Journal-Dateien. Bewusst KEINE Muster, die normale Nutzerdaten treffen
-# koennten (frueher: "Singleton*", "*-journal", "Local Storage", "leveldb", "*.ldb", "blob_storage" ...).
-# Jede so gefilterte Datei wird im lokalen Scan im Reiter "Skipped" mit Grund aufgefuehrt
-# (siehe filtered_reason in CopyWorker._scan_copy_local_pipelined).
 _SKIP_GLOBS: tuple[str, ...] = (
     ".lock", "lockfile", ".lck", ".parentlock",
     "SingletonLock", "SingletonCookie", "SingletonSocket",
     "Network Cache", "startupCache", "jumpListCache", "GPUCache", "ShaderCache",
     "*.sqlite-wal", "*.sqlite-shm", "*.sqlite-journal", "*.db-wal", "*.db-shm", "*.db-journal",
     "*.tmp", "*.baklz4",
-    "recovery.jsonlz4", "recovery.baklz4", "sessionstore-backups",
+    "recovery.jsonlz4", "sessionstore-backups",
     "Thumbs.db", ".DS_Store", ".quota", ".user64", ".healthcheck", ".active-update",
     VERSION_INCOMPLETE_MARK,
 )
@@ -124,8 +129,13 @@ def _build_skip_matcher(globs: tuple[str, ...]):
 _should_skip = _build_skip_matcher(_SKIP_GLOBS)
 
 
+def _is_tmp_name(name: str) -> bool:
+    return name.endswith(".part") and _TMP_NAME_RE.search(name) is not None
+
+
 def _is_skipped_name(name: str) -> bool:
-    return _should_skip(name) or (name.endswith(".part") and _TMP_NAME_RE.search(name) is not None)
+    return _is_tmp_name(name) or _should_skip(name)
+
 
 _SMB_LINE_RE = re.compile(
     r"^(.+?)\s+([ADRHNSV]*)\s*(?:\(.*?\)\s*)?(\d+)"
@@ -143,6 +153,7 @@ _SMB_MONTHS = {
 _SMB_MTIME_TOLERANCE = 2
 
 
+@lru_cache(maxsize=8192)
 def _parse_smb_mtime(raw: str) -> int:
     m = _SMB_MTIME_RE.match(raw.strip())
     if not m:
@@ -161,15 +172,64 @@ def _parse_smb_mtime(raw: str) -> int:
 
 
 _SMB_DOWN_RE = re.compile(
-    r"HOST IS DOWN|NT_STATUS_HOST_UNREACHABLE|NT_STATUS_IO_TIMEOUT|"
-    r"NT_STATUS_CONNECTION_REFUSED|NT_STATUS_NETWORK_UNREACHABLE|"
-    r"NT_STATUS_CONNECTION_RESET|NT_STATUS_CONNECTION_DISCONNECTED|"
-    r"CONNECTION REFUSED|NO ROUTE TO HOST|NETWORK IS UNREACHABLE|"
-    r"CONNECTION TIMED OUT|TIMEOUT",
+    r"HOST IS DOWN|CONNECTION REFUSED|NO ROUTE TO HOST|NETWORK IS UNREACHABLE|CONNECTION TIMED OUT|TIMEOUT",
     re.I,
 )
 
 _NOTIFY_SEND: str | None = shutil.which("notify-send")
+
+
+_BACKGROUND_NICE = 10
+_BACKGROUND_IOPRIO_LEVEL = 6
+_IOPRIO_WHO_PROCESS = 1
+_IOPRIO_CLASS_BE = 2
+_IOPRIO_CLASS_SHIFT = 13
+_IOPRIO_SET_NR: dict[str, int] = {
+    "x86_64": 251, "aarch64": 30, "riscv64": 30, "i386": 289, "i686": 289, "armv7l": 314,
+}
+
+
+def lower_priority() -> None:
+    tid = threading.get_native_id()
+    with contextlib.suppress(OSError, AttributeError):
+        current = os.getpriority(os.PRIO_PROCESS, tid)
+        if current < _BACKGROUND_NICE:
+            os.setpriority(os.PRIO_PROCESS, tid, _BACKGROUND_NICE)
+    number = _IOPRIO_SET_NR.get(platform.machine())
+    if number is None:
+        return
+    value = (_IOPRIO_CLASS_BE << _IOPRIO_CLASS_SHIFT) | _BACKGROUND_IOPRIO_LEVEL
+    with contextlib.suppress(OSError, AttributeError):
+        ctypes.CDLL(None, use_errno=True).syscall(number, _IOPRIO_WHO_PROCESS, tid, value)
+
+
+class SleepInhibitor:
+    __slots__ = ("_held",)
+
+    def __init__(self) -> None:
+        self._held: list = []
+
+    def acquire(self, reason: str) -> None:
+        if self._held:
+            return
+        try:
+            from PyQt6.QtDBus import QDBusConnection, QDBusInterface
+            bus = QDBusConnection.systemBus()
+            if not bus.isConnected():
+                return
+            iface = QDBusInterface("org.freedesktop.login1", "/org/freedesktop/login1",
+                                   "org.freedesktop.login1.Manager", bus)
+            if not iface.isValid():
+                return
+            reply = iface.call("Inhibit", "sleep:shutdown", "Backup Helper", reason, "block")
+            arguments = reply.arguments()
+            if arguments:
+                self._held = [iface, reply, arguments[0]]
+        except Exception as exc:
+            logger.debug("sleep inhibitor unavailable: %s", exc)
+
+    def release(self) -> None:
+        self._held = []
 
 
 def _notify(title: str, body: str, urgency: str = "normal") -> None:
@@ -229,8 +289,11 @@ _PID        = os.getpid()
 _EUID       = os.geteuid()
 _tls        = threading.local()
 _TIME_CHECK_EVERY = 32
+_SEEN_DIRS_TLS_MAX = 4096
 _seen_dirs_global: set[str] = set()
 _seen_dirs_lock = threading.Lock()
+
+
 def _find_ram_dir() -> str | None:
     for cand in (os.environ.get("XDG_RUNTIME_DIR", ""), f"/run/user/{os.getuid()}", "/dev/shm"):
         if cand and os.path.isdir(cand) and os.access(cand, os.W_OK | os.X_OK):
@@ -246,18 +309,19 @@ _smb_procs_lock = threading.Lock()
 
 def _scan_dir_entries(src: str, dst: str, excl: frozenset, cancel: threading.Event,
                       filtered: "list[tuple[str, int]] | None" = None):
-    join     = os.path.join
     skip     = _should_skip
     is_set   = cancel.is_set
     has_excl = bool(excl)
     tmp_re   = _TMP_NAME_RE
+    dst_pre  = dst if dst.endswith(os.sep) else dst + os.sep
     with os.scandir(src) as it:
         for e in it:
             if is_set():
                 break
             name = e.name
-            if skip(name) or (name.endswith(".part") and tmp_re.search(name)):
-                if filtered is not None and not (name.endswith(".part") and tmp_re.search(name)):
+            tmp = name.endswith(".part") and tmp_re.search(name) is not None
+            if tmp or skip(name):
+                if filtered is not None and not tmp:
                     try:
                         filtered.append((e.path, 0 if e.is_dir(follow_symlinks=False)
                                          else e.stat(follow_symlinks=False).st_size))
@@ -269,14 +333,14 @@ def _scan_dir_entries(src: str, dst: str, excl: frozenset, cancel: threading.Eve
                 continue
             try:
                 if e.is_symlink():
-                    yield False, path, join(dst, name), True
+                    yield False, path, dst_pre + name, True
                     continue
                 if e.is_dir(follow_symlinks=False):
                     try:
                         dir_st = e.stat(follow_symlinks=False)
                     except OSError:
                         dir_st = None
-                    yield True, path, join(dst, name), dir_st
+                    yield True, path, dst_pre + name, dir_st
                     continue
                 if not e.is_file(follow_symlinks=False):
                     continue
@@ -286,7 +350,7 @@ def _scan_dir_entries(src: str, dst: str, excl: frozenset, cancel: threading.Eve
                     st = None
             except OSError:
                 continue
-            yield False, path, join(dst, name), st
+            yield False, path, dst_pre + name, st
 
 
 _hardlinks: dict[tuple[int, int], str] = {}
@@ -337,6 +401,7 @@ def _reset_dir_caches() -> None:
     with _perm_caps_lock:
         _perm_caps.clear()
     _dev_rotational.cache_clear()
+    rsync_available.cache_clear()
 
 
 _UMASK = _current_umask()
@@ -385,12 +450,19 @@ def _heuristic_mtime_tolerance_ns(dst_ns: int) -> int:
     return 0
 
 
-def _probe_mtime_tolerance_ns(directory: str) -> int:
-    probe = os.path.join(directory or ".", f".bh-probe.{_PID}.{threading.get_ident()}")
+def _open_probe(directory: str, suffix: str = "") -> "tuple[int, str] | None":
+    probe = os.path.join(directory or ".", f".bh-probe.{_PID}.{threading.get_ident()}{suffix}")
     try:
-        fd = os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        return os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), probe
     except OSError:
+        return None
+
+
+def _probe_mtime_tolerance_ns(directory: str) -> int:
+    opened = _open_probe(directory)
+    if opened is None:
         return _MTIME_TOL_UNKNOWN
+    fd, probe = opened
     try:
         os.utime(fd, ns=(_MTIME_PROBE_NS, _MTIME_PROBE_NS))
         got = os.fstat(fd).st_mtime_ns
@@ -461,11 +533,10 @@ def _fchmod_sticks(fd: int, mode: int) -> bool:
 
 
 def _probe_perm_caps(directory: str) -> int:
-    probe = os.path.join(directory or ".", f".bh-probe.{_PID}.{threading.get_ident()}.p")
-    try:
-        fd = os.open(probe, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-    except OSError:
+    opened = _open_probe(directory, ".p")
+    if opened is None:
         return -1
+    fd, probe = opened
     caps = 0
     try:
         if all(_fchmod_sticks(fd, mode) for mode in _PROBE_MODES):
@@ -473,13 +544,11 @@ def _probe_perm_caps(directory: str) -> int:
         if _EUID != 0:
             caps |= _CAP_OWNER
         else:
-            try:
+            with contextlib.suppress(OSError):
                 os.fchown(fd, _PROBE_OWNER_ID, _PROBE_OWNER_ID)
                 st = os.fstat(fd)
                 if st.st_uid == _PROBE_OWNER_ID and st.st_gid == _PROBE_OWNER_ID:
                     caps |= _CAP_OWNER
-            except OSError:
-                pass
     finally:
         os.close(fd)
         _silent_unlink(probe)
@@ -527,14 +596,13 @@ def sync_destinations(paths: Iterable[str]) -> list[tuple[str, str]]:
     seen_dev: set[int] = set()
     fallback_needed = False
     for raw in paths:
-        probe = raw
-        while probe and not os.path.isdir(probe):
-            parent = os.path.dirname(probe)
-            probe = "" if parent == probe else parent
+        probe = _nearest_existing(raw)
+        if probe and not os.path.isdir(probe):
+            probe = os.path.dirname(probe)
         if not probe:
             continue
         try:
-            fd = os.open(probe, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            fd = os.open(probe, os.O_RDONLY | os.O_DIRECTORY)
         except OSError:
             continue
         try:
@@ -556,10 +624,8 @@ def sync_destinations(paths: Iterable[str]) -> list[tuple[str, str]]:
         finally:
             os.close(fd)
     if fallback_needed:
-        try:
+        with contextlib.suppress(OSError):
             os.sync()
-        except OSError:
-            pass
     return failures
 
 
@@ -627,8 +693,10 @@ def _scan_workers_for(paths: Iterable[str]) -> int:
 
 
 def _tmp_path(dst: str, suffix: str) -> str:
-    parent, base = os.path.split(dst)
     tag = f".{_PID}.{threading.get_ident()}{suffix}"
+    if len(dst) - dst.rfind("/") - 1 <= 55:
+        return dst + tag
+    parent, base = os.path.split(dst)
     room = 255 - len(tag.encode())
     raw = os.fsencode(base)
     if len(raw) > room:
@@ -645,6 +713,8 @@ def _ensure_dir(path: str) -> bool:
         seen = _tls.seen_dirs = set()
     if path in seen:
         return True
+    if len(seen) >= _SEEN_DIRS_TLS_MAX:
+        seen.clear()
     with _seen_dirs_lock:
         if path in _seen_dirs_global:
             seen.add(path)
@@ -693,23 +763,42 @@ def _make_new_dir(path: str) -> "bool | None":
         except OSError as exc:
             logger.error("mkdir %s: %s", path, exc)
             return None
-        _remember_dir(path)
+        with _seen_dirs_lock:
+            _seen_dirs_global.add(path)
         return True
     return None
 
 
-def _remember_dir(path: str) -> None:
-    with _seen_dirs_lock:
-        _seen_dirs_global.add(path)
+_HAS_XATTR = hasattr(os, "listxattr") and hasattr(os, "setxattr") and hasattr(os, "getxattr")
 
 
-def _apply_dir_attrs(entries: list[tuple[str, int, int, int, int, int]]) -> None:
-    for path, mode, atime_ns, mtime_ns, uid, gid in sorted(entries, key=lambda e: e[0].count("/"), reverse=True):
+def _copy_dir_xattrs(src: str, dst: str) -> None:
+    if not _HAS_XATTR:
+        return
+    try:
+        names = os.listxattr(src, follow_symlinks=False)
+    except OSError:
+        return
+    for name in names:
+        try:
+            value = os.getxattr(src, name, follow_symlinks=False)
+            with contextlib.suppress(OSError):
+                if os.getxattr(dst, name, follow_symlinks=False) == value:
+                    continue
+            os.setxattr(dst, name, value, follow_symlinks=False)
+        except OSError as exc:
+            logger.debug("xattr %s of %s not copied: %s", name, src, exc)
+
+
+def _apply_dir_attrs(entries: list[tuple[str, str, int, int, int, int, int]]) -> None:
+    for path, src, mode, atime_ns, mtime_ns, uid, gid in sorted(
+            entries, key=lambda e: e[0].count("/"), reverse=True):
         try:
             current = os.lstat(path)
         except OSError as exc:
             logger.debug("lstat %s failed: %s", path, exc)
             continue
+        _copy_dir_xattrs(src, path)
         chowned = False
         if _EUID == 0 and (current.st_uid != uid or current.st_gid != gid):
             try:
@@ -732,6 +821,11 @@ def _apply_dir_attrs(entries: list[tuple[str, int, int, int, int, int]]) -> None
 
 def _format_unit(value: float) -> str:
     return format_size(value, 2)
+
+
+@lru_cache(maxsize=1)
+def rsync_available() -> bool:
+    return shutil.which("rsync") is not None
 
 
 _RSYNC_ERROR_TAIL = 5
@@ -778,7 +872,7 @@ def _relativize_excludes(raw_excludes: "list | None", base_dir: str, *,
             rel = os.path.relpath(ex_path, base_dir)
         except ValueError:
             continue
-        if rel == os.curdir or rel == os.pardir or rel.startswith(os.pardir + os.sep):
+        if rel in (os.curdir, os.pardir) or rel.startswith(os.pardir + os.sep):
             continue
         escaped = "/".join(_rsync_escape_component(p) for p in rel.split(os.sep))
         patterns.append("/" + escaped)
@@ -825,7 +919,7 @@ def _run_capture(cmd: list[str], timeout: float,
 
 
 def _rsync_list(spec: str, cancel: "threading.Event | None" = None) -> "list[tuple[str, str]] | None":
-    if shutil.which("rsync") is None:
+    if not rsync_available():
         return None
     res = _run_capture(build_rsync_list_cmd(spec), _RSYNC_LIST_TIMEOUT, cancel)
     if res is None:
@@ -877,7 +971,6 @@ def _rsync_src_arg(src: str, cancel: "threading.Event | None" = None) -> str:
     return f"{src}/" if os.path.isdir(src) else src
 
 
-
 _SMB_STATUS_TOKEN_RE = re.compile(r"NT_STATUS_[A-Z0-9_]+")
 _SMB_DOWN_STATUS = frozenset({
     "NT_STATUS_HOST_UNREACHABLE", "NT_STATUS_IO_TIMEOUT", "NT_STATUS_CONNECTION_REFUSED",
@@ -892,9 +985,12 @@ def _is_unreachable(err: str) -> bool:
     return bool(_SMB_DOWN_RE.search(err))
 
 
+_URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.\-]*://")
+
+
 def _parse_smb(url: str) -> tuple[str, str, str]:
     u = url.replace("\\", "/")
-    m = re.match(r"^[A-Za-z][A-Za-z0-9+.\-]*://", u)
+    m = _URL_SCHEME_RE.match(u)
     if m:
         u = u[m.end():]
     netloc, _, path = u.partition("/")
@@ -923,7 +1019,16 @@ def _run_futures(futs: list, cancel: threading.Event, tag: str = "worker") -> No
 
 
 def _silent_unlink(path: str) -> None:
-    try:
+    with contextlib.suppress(OSError):
         os.unlink(path)
-    except OSError:
-        pass
+
+
+def _write_all(fd: int, data: "bytes | bytearray | memoryview") -> None:
+    view = memoryview(data)
+    total = len(view)
+    written = 0
+    while written < total:
+        n = os.write(fd, view[written:])
+        if n == 0:
+            raise OSError("os.write returned 0")
+        written += n

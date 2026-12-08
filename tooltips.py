@@ -198,7 +198,8 @@ def copy_logic_tooltip() -> str:
             "- A file is <b>copied</b> if the destination is missing, the <b>size differs</b>, or its modification time differs from the source by more than the timestamp precision of the file systems involved (in <b>either</b> direction). The comparison is exact on modern file systems such as ext4, btrfs or XFS; coarser ones (e.g. FAT with 2 seconds) get a matching tolerance.<br>"
             "- A file is <b>skipped</b> only if the size matches <b>and</b> the modification time is within that tolerance. If only the permissions (or, when running as root, the owner) differ, the content is not copied again — the metadata is updated in place and the file is counted as <b>copied</b>.<br>"
             "- <b>Symlinks</b> are <b>preserved as symlinks</b> (same behavior as <code>rsync</code>/<code>cp -a</code>): the link itself is recreated at the destination, its target is <b>not</b> followed or copied as file content. Broken (dangling) links are replicated as-is rather than causing an error.<br>"
-            "- <b>Hardlinks</b> between files copied in the same run are recreated as hardlinks.<br><br>"
+            "- <b>Hardlinks</b> between files copied in the same run are recreated as hardlinks.<br>"
+            "- <b>Sparse files</b> stay sparse; <b>extended attributes</b> and <b>ACLs</b> of files and folders are copied along.<br><br>"
         )
         +
         tr(
@@ -219,17 +220,17 @@ def copy_logic_tooltip() -> str:
             "- Remote paths accept both <code>'user@host:/path'</code> and the bare rsync form <code>'host:/path'</code> (no explicit user). <code>'ssh://user@host/path'</code> works too.<br>"
             "- Connections run non-interactively (<code>BatchMode</code>), so key-based authentication must already be set up.<br>"
             "- New SSH host keys are trusted automatically on first connection (<code>StrictHostKeyChecking=accept-new</code>, if the installed OpenSSH supports it); if a host's key later <b>changes</b>, the connection is refused rather than silently accepted.<br>"
-            "- Mirror mode uses rsync's <code>--delete</code> flag; with confirmation enabled, deletions are always previewed first via a harmless <code>--dry-run</code> pass.<br><br>"
+            "- Mirror mode uses rsync's <code>--delete</code> flag; with confirmation enabled, deletions are always previewed first via a harmless <code>--dry-run</code> pass.<br>"
+            "- <code>-a</code> does not include ACLs or extended attributes, so they are <b>not</b> transferred over SSH.<br><br>"
         )
         +
         tr(
             "<b>Junk / Cache Skip-List</b> — applied consistently across <b>Local, SMB, and SSH</b> transfers alike. Entries are matched by name, as files or folders at any depth:<br>"
-            "- <b>Locks &amp; Handles:</b> <code>.lock</code>, <code>lockfile</code>, <code>.lck</code>, <code>.parentlock</code>, <code>Singleton*</code><br>"
-            "- <b>Browser Caches:</b> <code>Network Cache</code>, <code>startupCache</code>, <code>jumpListCache</code>, <code>GPUCache</code>, <code>ShaderCache</code>, <code>blob_storage</code><br>"
-            "- <b>Active DB states:</b> <code>*.sqlite-wal</code>, <code>*.sqlite-shm</code>, <code>*.db-wal</code>, <code>*.db-shm</code>, <code>*-journal</code>, <code>*_journal</code>, <code>*.ldb</code><br>"
-            "- <b>Web Storage:</b> <code>WebStorage</code>, <code>Session Storage</code>, <code>Local Storage</code>, <code>leveldb</code><br>"
-            "- <b>System &amp; Temp:</b> <code>Thumbs.db</code>, <code>.DS_Store</code>, <code>*.tmp</code>, <code>*.baklz4</code>, <code>recovery.jsonlz4</code>, <code>recovery.baklz4</code>, <code>sessionstore-backups</code><br>"
-            "- <b>Hidden system markers:</b> <code>.quota</code>, <code>.user64</code>, <code>.healthcheck</code>, <code>.active-update</code><br>"
+            "- <b>Locks &amp; Handles:</b> <code>.lock</code>, <code>lockfile</code>, <code>.lck</code>, <code>.parentlock</code>, <code>SingletonLock</code>, <code>SingletonCookie</code>, <code>SingletonSocket</code><br>"
+            "- <b>Browser Caches:</b> <code>Network Cache</code>, <code>startupCache</code>, <code>jumpListCache</code>, <code>GPUCache</code>, <code>ShaderCache</code><br>"
+            "- <b>Active DB states:</b> <code>*.sqlite-wal</code>, <code>*.sqlite-shm</code>, <code>*.sqlite-journal</code>, <code>*.db-wal</code>, <code>*.db-shm</code>, <code>*.db-journal</code><br>"
+            "- <b>System &amp; Temp:</b> <code>Thumbs.db</code>, <code>.DS_Store</code>, <code>*.tmp</code>, <code>*.baklz4</code>, <code>recovery.jsonlz4</code>, <code>sessionstore-backups</code><br>"
+            "- <b>Hidden system markers:</b> <code>.quota</code>, <code>.user64</code>, <code>.healthcheck</code>, <code>.active-update</code>, <code>.backup-helper-incomplete</code><br>"
             "<i>Note: The matching is case-insensitive for Local, SMB and SSH alike (‘THUMBS.DB’ is skipped just like ‘Thumbs.db’).</i><br><br>"
         )
         +
@@ -252,8 +253,8 @@ def copy_logic_tooltip() -> str:
             "- <b>Zero Visibility:</b> Passwords are <b>never</b> passed via command-line arguments to prevent exposure in process lists.<br>"
             "- <b>RAM-Only Storage:</b> Credentials are stored in a private directory on a RAM-backed file system (<code>$XDG_RUNTIME_DIR</code>, <code>/run/user/&lt;uid&gt;</code> or <code>/dev/shm</code> — whichever is available first). If none is available, no credential file is created and the connection is <b>aborted</b> — it never silently falls back to an anonymous session.<br>"
             "- <b>Race-Condition Protection:</b> Every <code>smbclient</code> call gets its own private credential file (mode <code>0600</code>), which exists only while that single call runs and is deleted immediately after the process ends.<br>"
-            "- <b>Secure Erasure:</b> Before deletion, the credential file is <b>overwritten with zeros</b> (Wipe) and synced.<br>"
-            "- <b>Guest Only Without Credentials:</b> An anonymous connection is used only if no credentials are stored at all. If credentials exist but cannot be handled securely, the connection is aborted instead.<br>"
+            "- <b>Secure Erasure:</b> Before deletion, the credential file is <b>overwritten with zeros</b> (Wipe) before it is deleted.<br>"
+            "- <b>Guest Only Without Credentials:</b> An anonymous connection is used only if no password is stored (a user name without a password also falls back to guest, with a warning in the log). If a password exists but cannot be handled securely, the connection is aborted instead.<br>"
             "- <b>Memory Safety:</b> The core password buffer (<code>SecureString</code>) is a mutable <code>bytearray</code> that is <b>manually zeroed</b> after use. During the credential-file write step the <code>bytearray</code> is written to the credential file directly through a <code>memoryview</code> — no additional immutable <code>bytes</code> copy is created — and the working copy is <b>zeroed byte-by-byte</b> immediately afterwards in a <code>finally</code> block, before the file itself is wiped and deleted. <i>Note:</i> When a password is typed in or read from KWallet or the keyring, the toolkit and the storage backend inevitably hand it over as a short-lived <code>str</code> that Python cannot overwrite."
         )
     )

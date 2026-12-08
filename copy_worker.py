@@ -1,5 +1,6 @@
 import collections
 import concurrent.futures
+import contextlib
 import errno
 import os
 import queue
@@ -35,9 +36,9 @@ from copy_worker_core import (
     _smb_procs, _smb_procs_lock, _RSYNC_DELETE_RE, _RSYNC_ERROR_TAIL,
     _scale_params, _scan_dir_entries, _check_destination_space, _copy_workers_for, _scan_workers_for,
     _ensure_dir, _make_new_dir, _apply_dir_attrs, _tmp_path, _reset_dir_caches,
-    _parse_smb, _run_futures, _silent_unlink, _hardlink_lookup, _hardlink_register,
-    _ssh_join, _rsync_excludes, _rsync_src_arg, _ssh_dir_is_empty,
-    link_dest_candidate, set_link_dests,
+    _parse_smb, _run_futures, _silent_unlink, _write_all, _hardlink_lookup, _hardlink_register,
+    _HAS_XATTR, _ssh_join, _rsync_excludes, _rsync_src_arg, _ssh_dir_is_empty, rsync_available,
+    link_dest_candidate, set_link_dests, lower_priority, SleepInhibitor,
 )
 from copy_worker_smb import (
     _get_smb_credentials,
@@ -75,7 +76,6 @@ def _bump_count(tc: dict, title: str, idx: int) -> None:
 
 
 def _do_copy(entry, cancel: threading.Event, ok_l: list, sk_l: list, er_l: list, tc: dict) -> None:
-
     src, dst, title, st = entry
     try:
         status, aux, sz = _copy_file(src, dst, cancel, st)
@@ -84,13 +84,15 @@ def _do_copy(entry, cancel: threading.Event, ok_l: list, sk_l: list, er_l: list,
         status, aux, sz = "error", str(exc), 0
     if status == "ok":
         ok_l.append((src, dst, sz))
-        if title: _bump_count(tc, title, 0)
+        slot = 0
     elif status == "skip":
         sk_l.append((src, aux or tr("Up to date"), sz))
-        if title: _bump_count(tc, title, 1)
+        slot = 1
     else:
         er_l.append((src, aux, 0))
-        if title: _bump_count(tc, title, 2)
+        slot = 2
+    if title:
+        _bump_count(tc, title, slot)
 
 
 _META_SAME = 0
@@ -188,11 +190,9 @@ def _copy_symlink(src: str, dst: str) -> tuple:
     dst_st = _lstat_or_none(dst)
 
     if dst_st is not None and stat.S_ISLNK(dst_st.st_mode):
-        try:
+        with contextlib.suppress(OSError):
             if os.readlink(dst) == target:
                 return "skip", tr("Up to date"), 0
-        except OSError:
-            pass
 
     if not _ensure_dir(os.path.dirname(dst)):
         return "error", tr("Directory could not be created"), 0
@@ -221,13 +221,14 @@ def _copy_symlink(src: str, dst: str) -> tuple:
 
 _HAS_COPY_FILE_RANGE = hasattr(os, "copy_file_range")
 _HAS_SENDFILE = hasattr(os, "sendfile")
-_HAS_XATTR = hasattr(os, "listxattr") and hasattr(os, "setxattr") and hasattr(os, "getxattr")
 
 
 _CFR_FALLBACK_ERRNOS = frozenset({
     errno.ENOSYS, errno.EOPNOTSUPP, errno.ENOTSUP, errno.EXDEV, errno.EINVAL,
     errno.EBADF, errno.EOVERFLOW, errno.ENODEV, errno.ENOTTY, errno.ESPIPE, errno.EPERM,
 })
+_FATAL_IO_ERRNOS = frozenset({errno.ENOSPC, errno.EDQUOT, errno.EIO, errno.EROFS})
+_DROP_CACHE_MIN = 64 * 1024 * 1024
 
 
 def _copy_loop(rfd: int, wfd: int, total: int, cancel: threading.Event) -> "tuple[int, OSError | None]":
@@ -252,18 +253,12 @@ def _copy_loop(rfd: int, wfd: int, total: int, cancel: threading.Event) -> "tupl
         if exc.errno not in _CFR_FALLBACK_ERRNOS:
             raise
         logger.debug("copy_file_range not supported, falling back: %s", exc)
-        try:
+        with contextlib.suppress(OSError):
             os.lseek(wfd, 0, os.SEEK_SET)
-        except OSError:
-            pass
-        try:
+        with contextlib.suppress(OSError):
             os.ftruncate(wfd, 0)
-        except OSError as _e:
-            logger.debug("ftruncate fallback failed for wfd: %s", _e)
-        try:
+        with contextlib.suppress(OSError):
             os.lseek(rfd, 0, os.SEEK_SET)
-        except OSError:
-            pass
         rem = total
     if rem > 0 and _HAS_SENDFILE:
         offset = total - rem
@@ -290,21 +285,17 @@ def _copy_loop(rfd: int, wfd: int, total: int, cancel: threading.Event) -> "tupl
             seek_to = total - rem
             os.lseek(rfd, seek_to, os.SEEK_SET)
             os.lseek(wfd, seek_to, os.SEEK_SET)
+            buf = memoryview(bytearray(min(rem, _IO_BUF)))
             while rem > 0:
                 if cancel.is_set():
                     raise InterruptedError
-                buf = os.read(rfd, min(rem, _IO_BUF))
-                if not buf:
+                n = os.readv(rfd, [buf[:min(rem, len(buf))]])
+                if n == 0:
                     break
-                written = 0
-                while written < len(buf):
-                    n = os.write(wfd, buf[written:])
-                    if n == 0:
-                        raise OSError("os.write returned 0")
-                    written += n
-                rem -= len(buf)
+                _write_all(wfd, buf[:n])
+                rem -= n
                 if sink is not None:
-                    sink(len(buf))
+                    sink(n)
         except InterruptedError:
             raise
         except OSError as exc:
@@ -387,21 +378,6 @@ def _copy_sparse_or_dense(rfd: int, wfd: int, size: int, cancel: threading.Event
     return _copy_loop(rfd, wfd, size, cancel)
 
 
-_FATAL_IO_ERRNOS = frozenset({errno.ENOSPC, errno.EDQUOT, errno.EIO, errno.EROFS})
-_FSYNC_UNSUPPORTED_ERRNOS = frozenset({errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP, errno.ENOSYS})
-_DROP_CACHE_MIN = 64 * 1024 * 1024
-
-
-def _fsync_data(fd: int, path: str) -> None:
-    try:
-        os.fdatasync(fd)
-    except OSError as exc:
-        if exc.errno in _FSYNC_UNSUPPORTED_ERRNOS:
-            logger.debug("fsync not supported for %s: %s", path, exc)
-            return
-        raise
-
-
 def _copy_xattrs(rfd: int, wfd: int) -> None:
     if not _HAS_XATTR:
         return
@@ -417,12 +393,9 @@ def _copy_xattrs(rfd: int, wfd: int) -> None:
 
 
 def _close_quiet(fd: "int | None") -> None:
-    if fd is None:
-        return
-    try:
-        os.close(fd)
-    except OSError:
-        pass
+    if fd is not None:
+        with contextlib.suppress(OSError):
+            os.close(fd)
 
 
 class _IncompleteCopyError(OSError):
@@ -472,8 +445,13 @@ def _link_existing(first: str, dst: str, tmp: str, size: int) -> bool:
 def _copy_file(src, dst, cancel, cached_st=None):
     if cached_st is True:
         return _copy_symlink(src, dst)
-    if cached_st is None and os.path.islink(src):
-        return _copy_symlink(src, dst)
+    if cached_st is None:
+        try:
+            cached_st = os.lstat(src)
+        except OSError:
+            return "error", tr("Source unreadable"), 0
+        if stat.S_ISLNK(cached_st.st_mode):
+            return _copy_symlink(src, dst)
 
     for _attempt in range(2):
         tmp = ""
@@ -527,11 +505,14 @@ def _copy_file(src, dst, cancel, cached_st=None):
                     success = True
                     return "ok", dst, st.st_size
 
-            _may_use_noatime = _EUID == 0 or st.st_uid == _EUID
-            try:
-                rfd = os.open(src, os.O_RDONLY | (_O_NOATIME if _may_use_noatime else 0))
-            except OSError:
-                rfd = os.open(src, os.O_RDONLY)
+            src_flags = os.O_RDONLY | os.O_NOFOLLOW
+            if _O_NOATIME and _EUID in (0, st.st_uid):
+                try:
+                    rfd = os.open(src, src_flags | _O_NOATIME)
+                except PermissionError:
+                    rfd = os.open(src, src_flags)
+            else:
+                rfd = os.open(src, src_flags)
 
             try:
                 opened_st = os.fstat(rfd)
@@ -566,15 +547,8 @@ def _copy_file(src, dst, cancel, cached_st=None):
                     logger.debug("Could not fchmod %s: %s", tmp, e)
 
             if st.st_size >= _SMALL_FILE_MAX:
-                try:
-                    os.ftruncate(wfd, st.st_size)
-                except OSError:
-                    pass
-                try:
+                with contextlib.suppress(OSError):
                     os.posix_fadvise(rfd, 0, st.st_size, os.POSIX_FADV_SEQUENTIAL)
-                    os.posix_fadvise(wfd, 0, st.st_size, os.POSIX_FADV_SEQUENTIAL)
-                except OSError:
-                    pass
 
             if _is_sparse(st):
                 copied, copy_err = _copy_sparse_or_dense(rfd, wfd, st.st_size, cancel)
@@ -595,14 +569,9 @@ def _copy_file(src, dst, cancel, cached_st=None):
             except OSError as e:
                 logger.debug("Could not preserve timestamps for %s: %s", tmp, e)
 
-            if copied >= _SMALL_FILE_MAX:
-                _fsync_data(wfd, tmp)
             if copied >= _DROP_CACHE_MIN:
-                try:
+                with contextlib.suppress(OSError):
                     os.posix_fadvise(rfd, 0, 0, os.POSIX_FADV_DONTNEED)
-                    os.posix_fadvise(wfd, 0, 0, os.POSIX_FADV_DONTNEED)
-                except OSError:
-                    pass
 
             closing_fd, wfd = wfd, None
             os.close(closing_fd)
@@ -694,7 +663,7 @@ class _EntryTracker:
                 if prev is None:
                     prev = self._emitted[title] = [0, 0, 0, 0]
                 delta = [cur[i] - prev[i] for i in range(4)]
-                if delta[0] or delta[1] or delta[2] or delta[3]:
+                if any(delta):
                     prev[:] = cur
                     pending.append((title, delta))
         for title, d in pending:
@@ -727,7 +696,8 @@ class _Flusher:
         return self._meter.counts()
 
     def set_flush_thresh(self, thresh: int) -> None:
-        with self._lock: self._flush_thresh = thresh
+        with self._lock:
+            self._flush_thresh = thresh
 
     def push(self, ok=(), sk=(), er=(), de=(), *, work: "int | None" = None,
              release_work: int = 0, release_size: int = 0, force: bool = False) -> None:
@@ -737,10 +707,10 @@ class _Flusher:
             self._meter.record(ok, sk, er, de, work=work, release_work=release_work, release_size=release_size)
         now = time.monotonic()
         with self._lock:
-            if ok: self._ok.extend(ok)
-            if sk: self._sk.extend(sk)
-            if er: self._er.extend(er)
-            if de: self._de.extend(de)
+            self._ok.extend(ok)
+            self._sk.extend(sk)
+            self._er.extend(er)
+            self._de.extend(de)
             n = len(self._ok) + len(self._sk) + len(self._er) + len(self._de)
             if n == 0:
                 return
@@ -760,7 +730,6 @@ class _Flusher:
 
 def _push_errors(flusher: "_Flusher", tracker: "_EntryTracker",
                  errors: "list[tuple[str, str, str]]") -> None:
-
     if not errors:
         return
     flusher.push(er=[(src, msg, 0) for src, msg, _t in errors], force=True)
@@ -875,8 +844,9 @@ class CopyWorker(QThread):
         if self._finish_args is None:
             self._finish_args = (copied, skipped, errors, deleted, cancelled)
 
-    def _configure(self, tasks) -> None:
-        self._hooks = self._extract_hooks(tasks)
+    def _configure(self, tasks, *, with_hooks: bool = True) -> None:
+        if with_hooks:
+            self._hooks = self._extract_hooks(tasks)
         self._mirror_pairs = self._extract_mirror_pairs(tasks)
         self.tasks = self._normalize_tasks(tasks)
 
@@ -999,10 +969,8 @@ class CopyWorker(QThread):
         self._cancel.set()
         with _smb_procs_lock:
             for proc in list(_smb_procs.values()):
-                try:
+                with contextlib.suppress(OSError):
                     proc.kill()
-                except OSError:
-                    pass
 
     @staticmethod
     def _fire_hooks(entry_title: str, phase: str, hooks: list[str], abort: bool,
@@ -1057,6 +1025,9 @@ class CopyWorker(QThread):
 
     def run(self) -> None:
         _reset_dir_caches()
+        lower_priority()
+        inhibitor = SleepInhibitor()
+        inhibitor.acquire("Backup in progress")
         failure: Exception | None = None
         try:
             if self._prepare_raw is not None and not self._prepare():
@@ -1080,6 +1051,7 @@ class CopyWorker(QThread):
                 if failure is not None:
                     self.prepared.emit([], [DeleteError(path=tr("Preparing…"), title="", reason=str(failure))])
                 finish_args = (0, 0, 0, 0, self._cancel.is_set())
+            inhibitor.release()
             self.finished_work.emit(*finish_args)
 
     def _ask_confirm(self, title: str, paths: list[str]) -> bool:
@@ -1141,9 +1113,7 @@ class CopyWorker(QThread):
             self._finalize_versions(None, None)
             self._emit_finished(0, 0, 0, 0, True)
             return False
-        hooks = self._hooks
-        self._configure(result.tasks)
-        self._hooks = hooks
+        self._configure(result.tasks, with_hooks=False)
         return True
 
     def _finalize_versions(self, flusher: "_Flusher | None", tracker: "_EntryTracker | None") -> None:
@@ -1391,6 +1361,13 @@ class CopyWorker(QThread):
         if self._cancel.is_set():
             return
 
+        if not rsync_available():
+            logger.error("rsync binary not found — remote task '%s' reported as error", title or src)
+            flusher.push(er=[(src, tr("'rsync' not found — install it (package 'rsync') to enable SSH backups"), 0)],
+                         work=COST_REMOTE_TASK)
+            _track(0, 0, 1)
+            return
+
         rsync_src = _rsync_src_arg(src, self._cancel)
         excludes_raw = list(extra[0]) if extra and extra[0] else None
         excludes = _rsync_excludes(rsync_src, excludes_raw)
@@ -1403,13 +1380,6 @@ class CopyWorker(QThread):
                 flusher.push(er=[(src, blocked, 0)], work=COST_REMOTE_TASK)
                 _track(0, 0, 1)
                 return
-
-        if shutil.which("rsync") is None:
-            logger.error("rsync binary not found — remote task '%s' reported as error", title or src)
-            flusher.push(er=[(src, tr("'rsync' not found — install it (package 'rsync') to enable SSH backups"), 0)],
-                         work=COST_REMOTE_TASK)
-            _track(0, 0, 1)
-            return
 
         cmd = build_rsync_cmd(rsync_src, dst, exclude=excludes, delete=mirror)
         logger.debug("_copy_ssh_tasks: %s", " ".join(cmd))
@@ -1449,10 +1419,8 @@ class CopyWorker(QThread):
         with _smb_procs_lock:
             _smb_procs[_tid] = proc
         if self._cancel.is_set():
-            try:
+            with contextlib.suppress(OSError):
                 proc.kill()
-            except OSError:
-                pass
         try:
             try:
                 for raw_line in proc.stdout:
@@ -1462,7 +1430,7 @@ class CopyWorker(QThread):
                     line = raw_line.strip()
                     if not line:
                         continue
-                    m = self._RSYNC_PROGRESS_RE.match(line)
+                    m = self._RSYNC_PROGRESS_RE.match(line) if "%" in line else None
                     if m:
                         pct = int(m.group(2))
                         if pct != last_pct:
@@ -1488,10 +1456,8 @@ class CopyWorker(QThread):
         finally:
             with _smb_procs_lock:
                 _smb_procs.pop(_tid, None)
-            try:
+            with contextlib.suppress(OSError):
                 proc.stdout.close()
-            except OSError:
-                pass
 
         if deleted_this_task:
             flusher.push(de=deleted_this_task, force=True)
@@ -1513,7 +1479,6 @@ class CopyWorker(QThread):
             flusher.push(er=[(src, msg, 0)], work=COST_REMOTE_TASK, release_work=credit)
             _track(0, 0, 1, len(deleted_this_task))
             logger.error("rsync exit %d: %s → %s (%s)", proc.returncode, src, dst, detail or "no output captured")
-
 
     def _mirror_guard(self, src: str, rsync_src: str) -> "str | None":
         empty_msg = tr("Source directory is empty — mirror deletion skipped to protect the destination")
@@ -1553,14 +1518,13 @@ class CopyWorker(QThread):
 
     def _scan_copy_local_pipelined(self, tasks: list, flusher: "_Flusher", tracker: "_EntryTracker", *,
                                     on_plan_change: "Callable[[int, int, int], None] | None" = None,
-                                    on_scan_done: "Callable[[], None] | None" = None) -> int:
-
+                                    on_scan_done: "Callable[[], None] | None" = None) -> None:
         cancel = self._cancel
         meter = self.meter
         if not tasks:
             if on_scan_done is not None:
                 on_scan_done()
-            return 0
+            return
 
         up_to_date = tr("Up to date")
         filtered_reason = tr("Filtered: lock/cache/temporary file")
@@ -1764,9 +1728,8 @@ class CopyWorker(QThread):
                     finally:
                         _dq()
 
-            if batch and not cancel.is_set():
-                if _put_batch(batch):
-                    batch = []
+            if batch and not cancel.is_set() and _put_batch(batch):
+                batch = []
 
             if batch:
                 local_n -= len(batch)
@@ -1862,10 +1825,8 @@ class CopyWorker(QThread):
             all_futs = [pool.submit(_run_scan)] + [pool.submit(_copy_worker) for _ in range(n_copy)]
             _run_futures(all_futs, cancel, "pipeline worker")
         finally:
-            pool.shutdown(wait=True, cancel_futures=False)
+            pool.shutdown(wait=True)
             _apply_dir_attrs(dir_attrs)
-
-        return found[0] + missing[0]
 
     @staticmethod
     def _prepare_dst_dir(src: str, dst: str, dir_st: "os.stat_result | None",
@@ -1884,13 +1845,14 @@ class CopyWorker(QThread):
                 return None
             if created:
                 with lock:
-                    attrs.append((dst, root_st.st_mode, root_st.st_atime_ns, root_st.st_mtime_ns,
+                    attrs.append((dst, src, root_st.st_mode, root_st.st_atime_ns, root_st.st_mtime_ns,
                                   root_st.st_uid, root_st.st_gid))
             return True
         created = _make_new_dir(dst)
         if created is not None and stat.S_ISDIR(dir_st.st_mode):
             with lock:
-                attrs.append((dst, dir_st.st_mode, dir_st.st_atime_ns, dir_st.st_mtime_ns, dir_st.st_uid, dir_st.st_gid))
+                attrs.append((dst, src, dir_st.st_mode, dir_st.st_atime_ns, dir_st.st_mtime_ns,
+                              dir_st.st_uid, dir_st.st_gid))
         return None if created is None else True
 
     def _probe_shares(self, smb_tasks, user, pw) -> tuple[set, set, bool, set]:
@@ -1959,7 +1921,7 @@ class CopyWorker(QThread):
         return alive, errors
 
     def _copy_smb_all(self, smb_expanded: list, smb_errors: list, user: str, pw: "_SecurePw | None", guest: bool,
-                      flusher: _Flusher, tracker: _EntryTracker) -> None:
+                      flusher: "_Flusher", tracker: "_EntryTracker") -> None:
         cancel = self._cancel
 
         _push_errors(flusher, tracker, smb_errors)
