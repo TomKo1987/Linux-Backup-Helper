@@ -253,6 +253,8 @@ def _copy_loop(rfd: int, wfd: int, total: int, cancel: threading.Event) -> "tupl
         if exc.errno not in _CFR_FALLBACK_ERRNOS:
             raise
         logger.debug("copy_file_range not supported, falling back: %s", exc)
+        if sink is not None and rem < total:
+            sink(rem - total)
         with contextlib.suppress(OSError):
             os.lseek(wfd, 0, os.SEEK_SET)
         with contextlib.suppress(OSError):
@@ -313,10 +315,9 @@ def _is_sparse(st: "os.stat_result") -> bool:
             and st.st_blocks * 512 + _SPARSE_SLACK < st.st_size)
 
 
-def _copy_extents(rfd: int, wfd: int, size: int, cancel: threading.Event) -> None:
+def _copy_extents(rfd: int, wfd: int, size: int, cancel: threading.Event, sink=None) -> None:
     pos = 0
     use_cfr = _HAS_COPY_FILE_RANGE
-    sink = stream_sink()
     while pos < size:
         try:
             start = os.lseek(rfd, pos, os.SEEK_DATA)
@@ -357,8 +358,16 @@ def _copy_extents(rfd: int, wfd: int, size: int, cancel: threading.Event) -> Non
 
 
 def _copy_sparse_or_dense(rfd: int, wfd: int, size: int, cancel: threading.Event) -> "tuple[int, OSError | None]":
+    sink = stream_sink()
+    counted = [0]
+
+    def counting_sink(n: int) -> None:
+        counted[0] += n
+        if sink is not None:
+            sink(n)
+
     try:
-        _copy_extents(rfd, wfd, size, cancel)
+        _copy_extents(rfd, wfd, size, cancel, counting_sink)
         return size, None
     except InterruptedError:
         raise
@@ -366,6 +375,8 @@ def _copy_sparse_or_dense(rfd: int, wfd: int, size: int, cancel: threading.Event
         if exc.errno in _FATAL_IO_ERRNOS:
             raise
         logger.debug("sparse copy not possible, copying densely: %s", exc)
+    if sink is not None and counted[0] > 0:
+        sink(-counted[0])
     for fd in (rfd, wfd):
         try:
             os.lseek(fd, 0, os.SEEK_SET)
@@ -759,6 +770,13 @@ class _BatchBuffer:
         self._cur = 0
 
     def stream(self, n: int) -> None:
+        if n < 0:
+            back = min(-n, self._cur)
+            if back:
+                self._cur -= back
+                self.partial -= back
+                self._meter.add_inflight(-back, -back)
+            return
         room = self._cap - self._cur
         if room <= 0:
             return

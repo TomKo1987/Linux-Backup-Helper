@@ -434,12 +434,9 @@ class _ContrastBar(QWidget):
 
     def set_fraction(self, fraction: float) -> None:
         fraction = max(0.0, min(1.0, fraction))
-        if self._mode != "range":
-            self._mode = "range"
-            self._shown = 0.0
-        if fraction < self._shown:
-            self._shown = fraction
-        self._target = fraction
+        self._mode = "range"
+        if fraction > self._target:
+            self._target = fraction
         self._kick()
 
     def set_busy(self) -> None:
@@ -1528,8 +1525,7 @@ class CopyDialog(_StandardKeysMixin, QDialog):
         if step in (STEP_DELETE, STEP_VERSIONS):
             if view.step_total > 0:
                 badge = tr("{name} ({done:,} / {total:,})", name=title, done=view.step_done, total=view.step_total)
-                bar = tr("{name}  {pct}%  —  {done:,} / {total:,} items", name=title, pct=pct,
-                         done=view.step_done, total=view.step_total)
+                bar = badge
             else:
                 badge, bar = title, title
             return title, "🗑", badge, t["deleted"], t["deleted"], bar

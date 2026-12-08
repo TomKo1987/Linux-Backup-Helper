@@ -6,6 +6,7 @@ COST_FILE = 128 * 1024
 COST_SKIP = 4 * 1024
 COST_REMOTE_TASK = 64 * 1024 * 1024
 BAR_RANGE = 10_000
+HEAD_RANGE = BAR_RANGE // 20
 TAIL_RANGE = BAR_RANGE // 10
 
 STEP_PREPARE = "prepare"
@@ -51,6 +52,7 @@ class Snapshot:
     step_done: int
     step_total: int
     scan_complete: bool
+    head_reserved: bool
     tail_reserved: bool
     files_done: int
     files_total: int
@@ -73,10 +75,13 @@ class ProgressMeter:
         self._lock = threading.Lock()
         self._plans: dict[str, tuple[int, int, int]] = {}
         self._scan_complete = False
+        self._head_reserved = False
         self._tail_reserved = False
         self._step = STEP_PREPARE
         self._step_done = 0
         self._step_total = 0
+        self._acc: dict[str, list[int]] = {step: [0, 0] for step in _COUNTED_STEPS}
+        self._cur: dict[str, list[int]] = {step: [0, 0] for step in _COUNTED_STEPS}
         self._files_done = 0
         self._work_done = 0
         self._inflight_work = 0
@@ -107,15 +112,30 @@ class ProgressMeter:
 
     def set_step(self, step: str, done: int = 0, total: int = 0) -> None:
         with self._lock:
-            self._step = step
-            self._step_done = done
-            self._step_total = total
+            self._apply_step(step, done, total)
 
     def step_progress(self, step: str, done: int, total: int) -> None:
         with self._lock:
-            self._step = step
-            self._step_done = done
-            self._step_total = total
+            self._apply_step(step, done, total)
+
+    def _apply_step(self, step: str, done: int, total: int) -> None:
+        if step in _COUNTED_STEPS:
+            if step == STEP_DELETE:
+                self._head_reserved = True
+            cur = self._cur[step]
+            acc = self._acc[step]
+            if done == 0 and total == 0:
+                acc[0] += cur[0]
+                acc[1] += cur[1]
+                cur[0] = cur[1] = 0
+            else:
+                cur[0] = done
+                cur[1] = max(total, done)
+            done = acc[0] + cur[0]
+            total = acc[1] + cur[1]
+        self._step = step
+        self._step_done = done
+        self._step_total = total
 
     def current_step(self) -> str:
         with self._lock:
@@ -177,6 +197,7 @@ class ProgressMeter:
                 step_done=self._step_done,
                 step_total=self._step_total,
                 scan_complete=self._scan_complete,
+                head_reserved=self._head_reserved,
                 tail_reserved=self._tail_reserved,
                 files_done=self._files_done,
                 files_total=files_total,
@@ -216,50 +237,41 @@ class ProgressModel:
     def __init__(self) -> None:
         self._samples: deque[tuple[float, int, int, int]] = deque()
         self._floor = 0
-        self._last_step = ""
 
     def update(self, snap: Snapshot, now: float, *, finished: bool = False, cancelled: bool = False) -> ProgressView:
         step = snap.step
-        if step != self._last_step:
-            self._last_step = step
-            self._floor = 0
-
         determinate = False
         value = 0
         pct: "int | None" = None
 
-        base = BAR_RANGE - TAIL_RANGE if snap.tail_reserved else BAR_RANGE
+        low = HEAD_RANGE if snap.head_reserved else 0
+        high = BAR_RANGE - TAIL_RANGE if snap.tail_reserved else BAR_RANGE
+        ceiling = BAR_RANGE - 1
 
-        if finished:
-            if cancelled:
-                if snap.scan_complete and snap.work_total > 0:
-                    value = min(base, snap.work_done * base // snap.work_total)
-                    determinate = True
-                    pct = min(99, value // 100)
-            else:
+        if finished and not cancelled:
+            determinate = True
+            value = BAR_RANGE
+            pct = 100
+            self._floor = BAR_RANGE
+        else:
+            candidate = -1
+            if step == STEP_DELETE and snap.step_total > 0:
+                fraction = min(snap.step_done, snap.step_total)
+                candidate = fraction * HEAD_RANGE // snap.step_total
+            elif step == STEP_VERSIONS and snap.tail_reserved and snap.step_total > 0:
+                fraction = min(snap.step_done, snap.step_total)
+                candidate = high + fraction * TAIL_RANGE // snap.step_total
+            elif snap.scan_complete and (step == STEP_COPY or finished):
+                if snap.work_total > 0:
+                    candidate = low + min(snap.work_done, snap.work_total) * (high - low) // snap.work_total
+                elif step == STEP_COPY:
+                    candidate = high
+            if candidate >= 0:
+                self._floor = max(self._floor, min(ceiling, candidate))
+            if self._floor > 0:
                 determinate = True
-                value = BAR_RANGE
-                pct = 100
-        elif step == STEP_COPY and snap.scan_complete:
-            determinate = True
-            if snap.work_total > 0:
-                value = min(base, snap.work_done * base // snap.work_total)
-            else:
-                value = base
-            value = min(BAR_RANGE - 1, max(value, self._floor))
-            self._floor = value
-            pct = value // 100
-        elif step in _COUNTED_STEPS and snap.step_total > 0:
-            determinate = True
-            fraction = min(snap.step_done, snap.step_total)
-            if step == STEP_VERSIONS and snap.tail_reserved:
-                value = base + fraction * TAIL_RANGE // snap.step_total
-                value = min(BAR_RANGE - 1, max(value, self._floor))
-            else:
-                value = min(BAR_RANGE, fraction * BAR_RANGE // snap.step_total)
-                value = max(value, self._floor)
-            self._floor = value
-            pct = value // 100
+                value = self._floor
+                pct = value // 100
 
         speed = None
         per_s = None
