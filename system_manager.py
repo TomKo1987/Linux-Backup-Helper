@@ -15,7 +15,6 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
 
 from PyQt6.QtCore import Qt, QElapsedTimer, QThread, QTimer, pyqtSignal
 from PyQt6.QtGui import QColor, QIcon, QTextCursor, QCloseEvent, QKeyEvent
@@ -26,10 +25,9 @@ from PyQt6.QtWidgets import (
 
 from dotfiles_manager import first_path
 from firewall_rules import build_firewalld_commands, build_ufw_commands
-from linux_distro_helper import LinuxDistroHelper, ARCH_KERNEL_VARIANTS
-from privileged import SudoSession, pw_stdin as _pw_bytes, sudo_prefix as _sudo_prefix, zero_buffer as _zero
-from state import (S, _HOME, _USER, logger, apply_replacements, _ANSI_RE, active_pkg_names, active_dotfiles,
-                   frozen_safe_env)
+from linux_distro_helper import LinuxDistroHelper, ARCH_KERNEL_VARIANTS, _which
+from privileged import SudoSession, clean_env, pw_stdin as _pw_bytes, sudo_prefix as _sudo_prefix, zero_buffer as _zero
+from state import (S, _HOME, _USER, logger, apply_replacements, _ANSI_RE, active_pkg_names, active_dotfiles)
 from themes import current_theme, font_sz
 from translations import tr
 from ui_utils import fit_button_width, _StandardKeysMixin
@@ -37,8 +35,6 @@ from ui_utils import fit_button_width, _StandardKeysMixin
 
 _UNSET_TIMEOUT = -1
 _SUDO_PROMPT = "[sudo] password: "
-
-_SBIN_DIRS = ("/usr/local/sbin", "/usr/sbin", "/sbin")
 
 _ATOMIC_WRITE_SCRIPT = (
     'src=$1; dst=$(readlink -f -- "$2" 2>/dev/null) || dst=$2; [ -n "$dst" ] || dst=$2; new="$dst.bh-new"; '
@@ -53,14 +49,6 @@ _TIME_SYNC_UNITS = (
     "chronyd.service", "chrony.service", "ntpd.service", "ntp.service", "ntpsec.service",
     "openntpd.service", "systemd-timesyncd.service",
 )
-
-
-def _which(name: str) -> "str | None":
-    found = shutil.which(name)
-    if found:
-        return found
-    extra = os.pathsep.join(d for d in _SBIN_DIRS if os.path.isdir(d))
-    return shutil.which(name, path=extra) if extra else None
 
 
 _INFO_RE = re.compile(
@@ -100,6 +88,8 @@ _REFLECTOR_SAFE_IDS = frozenset({
 
 
 _OTHER_BOOTLOADERS = frozenset({"refind", "limine", "syslinux", "lilo", "rpi", "efistub"})
+
+_MANUAL_ENTRY_BOOTLOADERS = frozenset({"limine", "syslinux", "lilo", "efistub"})
 
 
 def _process_running(name: str) -> bool:
@@ -618,21 +608,10 @@ class SystemManagerThread(QThread):
         self._input_event: threading.Event = threading.Event()
         self._input_value: str = ""
         self._index_checked: bool = False
-        self._env_snapshot: dict = frozen_safe_env({"LC_ALL": "C", "LANG": "C", "LANGUAGE": "C"})
-        _path_parts = [p for p in self._env_snapshot.get("PATH", "").split(os.pathsep) if p]
-        for _sbin in _SBIN_DIRS:
-            if _sbin not in _path_parts and os.path.isdir(_sbin):
-                _path_parts.append(_sbin)
-        self._env_snapshot["PATH"] = os.pathsep.join(_path_parts) or "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+        self._env_snapshot: dict = clean_env()
         self._env_snapshot.setdefault("TERM", "dumb")
-        self.distro: LinuxDistroHelper | None = None
-        self._pkg_cache: _PackageCache | None = None
-        try:
-            if distro is not None:
-                self.distro = distro
-                self._pkg_cache = _PackageCache(distro)
-        except Exception as exc:
-            logger.warning("distro init: %s", exc)
+        self.distro: LinuxDistroHelper | None = distro
+        self._pkg_cache: _PackageCache | None = _PackageCache(distro) if distro is not None else None
 
     @property
     def terminated(self) -> bool: return self._stop.is_set()
@@ -697,13 +676,17 @@ class SystemManagerThread(QThread):
         self._pw.clear()
 
     def _prepare_tasks(self) -> None:
+        service_tasks = self._service_tasks()
+        fstrim_task = service_tasks.pop("enable_fstrim_timer", None)
         all_tasks = {
             **self._base_tasks(),
-            **self._service_tasks(),
+            **service_tasks,
             "remove_orphaned_packages": (tr("Removing orphaned packages…"), self._remove_orphans),
             "clean_cache": (tr("Cleaning cache…"), self._clean_cache),
             "clean_journal_logs": (tr("Cleaning systemd journal logs…"), self._clean_journal_logs)
         }
+        if fstrim_task is not None:
+            all_tasks["enable_fstrim_timer"] = fstrim_task
         self._enabled_tasks = {k: v for k, v in all_tasks.items() if k in S.system_manager_ops}
         self.taskListReady.emit([(k, d) for k, (d, _) in self._enabled_tasks.items()])
 
@@ -737,6 +720,11 @@ class SystemManagerThread(QThread):
         "crond": ("cronie-anacron",),
     }
 
+    _SERVICE_TASK_ORDER: tuple[str, ...] = (
+        "enable_printer_support", "enable_ssh_service", "enable_samba_network_filesharing",
+        "enable_bluetooth_service", "enable_atd_service", "enable_cronie_service", "install_snap",
+        "enable_ntp_sync", "enable_firewall", "enable_fstrim_timer")
+
     def _service_tasks(self) -> dict:
         if not self.distro: return {}
         d = self.distro
@@ -759,10 +747,10 @@ class SystemManagerThread(QThread):
             fw_pkgs = d.get_firewall_packages_for(fw_backend)
             specs["enable_firewall"] = (tr("Initialising firewall…"), fw_backend, lambda: fw_pkgs)
 
-        tasks = {
-            k: (desc, lambda key=k, s=svc, p=pkg_fn: self._run_service_task(key, s, p()))
-            for k, (desc, svc, pkg_fn) in specs.items()}
-        return tasks
+        ordered = [k for k in self._SERVICE_TASK_ORDER if k in specs]
+        return {
+            k: (specs[k][0], lambda key=k, s=specs[k][1], p=specs[k][2]: self._run_service_task(key, s, p()))
+            for k in ordered}
 
     def _run_service_task(self, key: str, service: str, packages: list) -> bool | str:
         if key == "enable_ntp_sync":
@@ -1149,7 +1137,8 @@ class SystemManagerThread(QThread):
         except subprocess.TimeoutExpired:
             try:
                 proc.kill()
-            except OSError:
+                proc.wait(timeout=5)
+            except (OSError, subprocess.SubprocessError):
                 pass
         except OSError:
             pass
@@ -1402,7 +1391,7 @@ class SystemManagerThread(QThread):
             except (urllib.error.URLError, TimeoutError, OSError, ssl.SSLError): continue
         return ""
 
-    def _update_mirrors(self) -> bool | str | Any:
+    def _update_mirrors(self) -> bool | str:
         if not self.distro: return False
         if self.distro.family() != "arch":
             self.outputReceived.emit(tr("Mirror update is only supported on Arch Linux"), "info")
@@ -1438,7 +1427,7 @@ class SystemManagerThread(QThread):
 
         if os.path.isfile("/etc/pacman.d/mirrorlist"):
             self._exec(["sudo", "cp", "-p", "/etc/pacman.d/mirrorlist", "/etc/pacman.d/mirrorlist.bak-backup-helper"])
-        cmd = [*_sudo_prefix(bool(self._pw), _SUDO_PROMPT), "reflector", "--verbose", "--latest", "10",
+        cmd = ["sudo", "reflector", "--verbose", "--latest", "10",
                "--protocol", "https", "--sort", "rate", "--save", "/etc/pacman.d/mirrorlist"]
         if country: cmd += ["--country", country]
         self.outputReceived.emit(tr("Running: {cmd}", cmd=' '.join(cmd)), "info")
@@ -1685,7 +1674,7 @@ class SystemManagerThread(QThread):
         if newly_installed and bootloader == "grub":
             if not self._regenerate_grub_cfg():
                 overall = False
-        elif newly_installed and bootloader in ("limine", "syslinux", "lilo", "efistub"):
+        elif newly_installed and bootloader in _MANUAL_ENTRY_BOOTLOADERS:
             self.outputReceived.emit(
                 tr("Bootloader '{bl}': boot entries for new kernels are not created automatically — "
                    "please add them manually.", bl=bootloader), "warning")
@@ -1922,7 +1911,7 @@ class SystemManagerThread(QThread):
         if not re.search(r"""^GRUB_DEFAULT=["']?saved["']?\s*$""", text, re.MULTILINE):
             self.outputReceived.emit(tr("Patching /etc/default/grub: setting GRUB_DEFAULT=saved…"), "info")
             new_text = re.sub(r"^GRUB_DEFAULT=.*$", "GRUB_DEFAULT=saved", text, flags=re.MULTILINE)
-            if "GRUB_DEFAULT=" not in text:
+            if not re.search(r"^GRUB_DEFAULT=", text, re.MULTILINE):
                 new_text = "GRUB_DEFAULT=saved\n" + new_text
             if not self._write_priv_file(grub_env, new_text):
                 self.outputReceived.emit(tr("Failed to patch /etc/default/grub"), "error")
@@ -2021,12 +2010,8 @@ class SystemManagerThread(QThread):
             created = self._create_systemd_boot_entry(kernel_pkg, entries_dir, esp)
             if not created:
                 return _Status.WARNING
-            target_conf = created
+            return self._apply_systemd_boot_default(created, esp)
 
-        if target_conf is None:
-            self.outputReceived.emit(tr("No systemd-boot entry could be determined for '{kernel_pkg}'",
-                                        kernel_pkg=kernel_pkg), "warning")
-            return _Status.WARNING
         return self._apply_systemd_boot_default(target_conf, esp)
 
     def _list_dir(self, directory: Path, suffix: str) -> list[str]:

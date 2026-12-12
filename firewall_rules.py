@@ -27,7 +27,6 @@ register_firewall_translations()
 
 VALID_ACTIONS = ("allow", "deny", "reject", "limit")
 VALID_DEFAULT_ACTIONS = ("default allow", "default deny", "default reject")
-VALID_DIRECTIONS = ("in", "out")
 VALID_PROTOS = ("both", "tcp", "udp")
 
 BASELINE_DEFAULTS = {"in": "default deny", "out": "default allow"}
@@ -53,10 +52,6 @@ def is_default_action(action: str) -> bool:
 
 def split_ports(port: str) -> list[str]:
     return [p.strip() for p in port.split(",") if p.strip()] if port else []
-
-
-def is_port_range(port: str) -> bool:
-    return bool(port) and ":" in port
 
 
 def is_multi_port(port: str) -> bool:
@@ -323,23 +318,24 @@ def build_firewalld_rich_rules(rule: dict) -> list[str]:
 
 
 def build_firewalld_commands(rules: list[dict], *, ensure_ssh_allowed: bool = True) -> list[list[str]]:
-    cmds = [["sudo", "firewall-cmd", "--set-default-zone=drop"]]
+    norms = [normalize_rule(rule) for rule in rules]
 
-    if ensure_ssh_allowed and not _rules_cover_ssh(rules):
-        cmds.append(["sudo", "firewall-cmd", "--zone=drop", "--add-service=ssh", "--permanent"])
-        cmds.append(["sudo", "firewall-cmd", "--zone=drop", "--add-service=ssh"])
+    zone = "drop"
+    for norm in norms:
+        if is_default_action(norm["action"]) and norm["direction"] == "in":
+            zone = _FIREWALLD_DEFAULT_ZONES[norm["action"].split()[1]]
 
-    for rule in rules:
-        norm = normalize_rule(rule)
+    cmds = [["sudo", "firewall-cmd", f"--set-default-zone={zone}"]]
 
+    if ensure_ssh_allowed and not _rules_cover_ssh(norms):
+        cmds.append(["sudo", "firewall-cmd", f"--zone={zone}", "--add-service=ssh", "--permanent"])
+        cmds.append(["sudo", "firewall-cmd", f"--zone={zone}", "--add-service=ssh"])
+
+    for norm in norms:
         if is_default_action(norm["action"]):
-            if norm["direction"] == "in":
-                zone = _FIREWALLD_DEFAULT_ZONES[norm["action"].split()[1]]
-                cmds.append(["sudo", "firewall-cmd", f"--set-default-zone={zone}"])
             continue
-
         for rich_rule in build_firewalld_rich_rules(norm):
-            cmds.append(["sudo", "firewall-cmd", "--permanent", f"--add-rich-rule={rich_rule}"])
+            cmds.append(["sudo", "firewall-cmd", "--permanent", f"--zone={zone}", f"--add-rich-rule={rich_rule}"])
 
     cmds.append(["sudo", "firewall-cmd", "--reload"])
     return cmds

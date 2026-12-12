@@ -1,3 +1,4 @@
+import pwd
 import shutil
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -47,7 +48,9 @@ class _OpsEditorMixin(_OpsMixinBase):
     if TYPE_CHECKING:
         _distro: "LinuxDistroHelper"
         _session: str | None
-        aur_helper_installed: bool
+        @property
+        def aur_helper_installed(self) -> bool:
+            return False
 
     def _edit_ops(self):
         bootloader, current_variant, _system_default_variant = _detect_boot_info(self)
@@ -323,11 +326,10 @@ class _OpsEditorMixin(_OpsMixinBase):
                 if _user_shell_combo is not None:
                     shell_override = _user_shell_combo.currentText()
                     try:
-                        import pwd as _pwd
                         binary = self._distro.get_shell_binary_name(shell_override)
-                        current = _pwd.getpwnam(_USER).pw_shell
+                        current = pwd.getpwnam(_USER).pw_shell
                         _dyn_status["shell_ok"] = (Path(current).name == binary)
-                    except (KeyError, ImportError, AttributeError):
+                    except (KeyError, AttributeError):
                         _dyn_status["shell_ok"] = False
 
                 _refreshed_raw = _build_op_text(
@@ -465,9 +467,10 @@ class _OpsEditorMixin(_OpsMixinBase):
             S.system_manager_ops = [k for cb_, k in widgets if cb_.isChecked() and cb_.isVisible()]
             if _aur_helper_combo is not None:
                 S.aur_helper = _aur_helper_combo.currentText()
-            S.kernels_to_install = [v for v in _KERNEL_VARIANTS if
-                                    _kernel_sub_cbs.get(v) and _kernel_sub_cbs[v].isChecked()
-                                    and _kernel_sub_cbs[v].isEnabled()]
+            if _kernel_sub_cbs:
+                S.kernels_to_install = [v for v in _KERNEL_VARIANTS if
+                                        _kernel_sub_cbs.get(v) and _kernel_sub_cbs[v].isChecked()
+                                        and _kernel_sub_cbs[v].isEnabled()]
             if _default_kernel_combo and _set_default_cb:
                 S.default_kernel = (_default_kernel_combo.currentData() or "") if _set_default_cb.isChecked() else ""
             if _user_shell_combo:

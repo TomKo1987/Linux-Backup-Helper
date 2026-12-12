@@ -190,7 +190,7 @@ class SystemManagerOptions(_AurHelperCacheMixin, _OpsEditorMixin, _DotfilesEdito
                 visible = txt_lower in _cb.text().lower()
                 _cb.setVisible(visible)
                 parent_widget = _cb.parentWidget()
-                if parent_widget is not None:
+                if isinstance(parent_widget, QWidget):
                     parent_widget.setVisible(visible)
                 if visible and is_specific and isinstance(_p, dict):
                     visible_sessions.add(_p.get("session", ""))
@@ -608,7 +608,7 @@ class SystemManagerLauncher(_AurHelperCacheMixin):
             _ik.add(_current_variant)
             _op_status = _compute_op_status(self._distro, self.aur_helper_installed, _sys_default,
                                             installed_kernels=_ik)
-            _kti_override = [] if "install_kernels" not in ops else None
+            _kti_override: list[str] | None = [] if "install_kernels" not in ops else None
             _raw = _build_op_text(self._distro, self._session, aur_helper_installed=self.aur_helper_installed,
                                   system_default_variant=_sys_default,
                                   op_status=_op_status, installed_kernels=_ik,

@@ -139,10 +139,7 @@ class _DotfilesEditorMixin(_DotfilesMixinBase):
 
             updated_files = []
             for item in (S.dotfiles or []):
-                if item not in files:
-                    updated_files.append(item)
-                    continue
-                cb_match = next((__cb for __cb, _f in checkboxes if _f == item), None)
+                cb_match = next((__cb for __cb, _f in checkboxes if _f is item), None)
                 if cb_match:
                     if do_delete and cb_match.checkState() == _STATE_DELETE:
                         continue
@@ -206,8 +203,8 @@ class _DotfilesEditorMixin(_DotfilesMixinBase):
             dlg.close()
             QTimer.singleShot(0, self._import_dotfiles)
 
-        for lbl, fn in [(tr("Import (.txt/.csv)"), _on_import_clicked), (tr("Export (.txt)"), self._export_dotfiles)]:
-            b = QPushButton(lbl)
+        for btn_text, fn in [(tr("Import (.txt/.csv)"), _on_import_clicked), (tr("Export (.txt)"), self._export_dotfiles)]:
+            b = QPushButton(btn_text)
             b.clicked.connect(fn)
             io_row.addWidget(b)
 

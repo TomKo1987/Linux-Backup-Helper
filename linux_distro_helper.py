@@ -16,7 +16,7 @@ from constants import USER_SHELLS, ARCH_KERNEL_VARIANTS, PKG_NAME_RE
 from state import logger
 from translations import tr
 
-__all__ = ["ARCH_KERNEL_VARIANTS", "SESSIONS", "USER_SHELLS", "LinuxDistroHelper", "distro_family", "is_valid_pkg_name"]
+__all__ = ["ARCH_KERNEL_VARIANTS", "SESSIONS", "USER_SHELLS", "LinuxDistroHelper", "distro_family", "is_valid_pkg_name", "_SBIN_DIRS", "_which"]
 
 _MIN_PARALLEL = 5
 _INSTALLED_TTL = 30.0
@@ -920,6 +920,10 @@ class LinuxDistroHelper:
             arch = _run_capture(["dpkg", "--print-architecture"])
             if arch:
                 out.append(f"linux-headers-{arch[0]}")
+            rpi = re.search(r"-(rpi-\w+)$", os.uname().release)
+            if rpi:
+                out.append(f"linux-headers-{rpi.group(1)}")
+                out.append("raspberrypi-kernel-headers")
             out.append("linux-headers-generic")
         elif fam in ("fedora", "amazon2"):
             out.append("kernel-devel")
@@ -1048,7 +1052,7 @@ class LinuxDistroHelper:
 
         if fam in ("suse", "suse-immutable"):
             raw = _run_capture(["zypper", "--no-refresh", "--non-interactive", "search", "--installed-only"])
-            explicit: set[str] = set()
+            marked: set[str] = set()
             every: set[str] = set()
             for line in raw:
                 cols = [c.strip() for c in line.split("|")]
@@ -1056,8 +1060,8 @@ class LinuxDistroHelper:
                     continue
                 every.add(cols[1])
                 if cols[0].startswith("i+"):
-                    explicit.add(cols[1])
-            return sorted(explicit or every), []
+                    marked.add(cols[1])
+            return sorted(marked or every), []
 
         if fam == "void":
             raw = _run_capture(["xbps-query", "-m"])
@@ -1240,9 +1244,17 @@ class LinuxDistroHelper:
         "alpine": "chronyd",
     }
 
-    def get_ntp_packages(self) -> list[Any]: return _lookup(self._NTP_PKGS, self.family())
+    def _ntp_without_systemd(self) -> bool:
+        return self.family() in ("debian", "arch") and not self.systemd_running()
+
+    def get_ntp_packages(self) -> list[Any]:
+        if self._ntp_without_systemd():
+            return ["chrony"]
+        return _lookup(self._NTP_PKGS, self.family())
 
     def get_ntp_service_name(self) -> str:
+        if self._ntp_without_systemd():
+            return "chrony" if self.family() == "debian" else "chronyd"
         svc = self._NTP_SVC.get(self.family())
         if svc:
             return svc
@@ -1341,6 +1353,7 @@ class LinuxDistroHelper:
     @staticmethod
     def read_efi_var(name: str, guid: str = _SD_BOOT_GUID) -> str | None:
         var_path = _EFIVARS_DIR / f"{name}-{guid}"
+        raw: bytes | None
         try:
             raw = var_path.read_bytes()
         except (FileNotFoundError, NotADirectoryError):

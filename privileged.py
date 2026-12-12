@@ -8,13 +8,14 @@ import threading
 import time
 from types import SimpleNamespace
 from collections.abc import Sequence
-from typing import Any
+from typing import Any, cast
 
+from linux_distro_helper import _SBIN_DIRS
 from state import logger, frozen_safe_env
 from translations import tr
 
 __all__ = [
-    "AuthRequired", "SudoSession", "authenticate", "auth_required_message",
+    "AuthRequired", "SudoSession", "authenticate", "auth_required_message", "clean_env",
     "doas_available", "is_root", "invalidate_sudo_probe", "passwordless_sudo", "priv_tool",
     "release_session", "pw_stdin", "run_privileged", "run_user_command", "split_sudo",
     "sudo_available", "sudo_prefix", "zero_buffer",
@@ -90,6 +91,9 @@ def sudo_prefix(has_password: bool, prompt: str = "") -> list[str]:
 def clean_env() -> dict:
     env = frozen_safe_env({"LC_ALL": "C", "LANG": "C", "LANGUAGE": "C"})
     env.pop("SUDO_ASKPASS", None)
+    parts = [d for d in env.get("PATH", "").split(os.pathsep) if d]
+    parts.extend(d for d in _SBIN_DIRS if d not in parts and os.path.isdir(d))
+    env["PATH"] = os.pathsep.join(parts) or "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
     return env
 
 
@@ -276,7 +280,7 @@ class SudoSession:
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                 env=clean_env())
             try:
-                out, _err = proc.communicate(input=buf, timeout=_VERIFY_TIMEOUT)
+                out, _err = proc.communicate(input=cast("bytes", cast(Sequence, buf)), timeout=_VERIFY_TIMEOUT)
             except subprocess.TimeoutExpired:
                 proc.kill()
                 out, _err = proc.communicate()
@@ -376,7 +380,7 @@ def _run_group(argv: Sequence[str], *, input_data: "bytes | bytearray | None", e
     state = "timeout"
     while True:
         try:
-            out, err = proc.communicate(input=pending, timeout=_GROUP_POLL)
+            out, err = proc.communicate(input=cast("bytes | None", pending), timeout=_GROUP_POLL)
             return "done", proc.returncode, out or b"", err or b""
         except subprocess.TimeoutExpired:
             pending = None

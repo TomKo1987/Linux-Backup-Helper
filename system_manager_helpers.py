@@ -1,5 +1,7 @@
 import concurrent.futures
+import html
 import json
+import pwd
 import re
 import shlex
 import shutil
@@ -31,8 +33,7 @@ _BR_RE = re.compile(r"<br\s*/?>", re.IGNORECASE)
 
 
 def _raw_to_label_html(raw: dict[str, tuple[str, str]]) -> dict[str, str]:
-    import html as _html_mod
-    return {k: _html_mod.escape(text).replace("&lt;br&gt;", "<br>") for k, (text, _) in raw.items()}
+    return {k: html.escape(text).replace("&lt;br&gt;", "<br>") for k, (text, _) in raw.items()}
 
 
 def _raw_to_checkbox_text(raw: dict[str, tuple[str, str]]) -> dict[str, str]:
@@ -157,10 +158,7 @@ def _add_select_all_tri(layout, checkboxes: list[TriCheckBox], cols: int = 1) ->
 
     def _sync_sa(*_):
         states = {cb.checkState() for cb in checkboxes}
-        if len(states) == 1:
-            new_state = states.pop()
-        else:
-            new_state = _STATE_DISABLED
+        new_state = states.pop() if len(states) == 1 else _STATE_DISABLED
         sa.blockSignals(True)
         sa.setCheckState(new_state)
         sa.blockSignals(False)
@@ -190,14 +188,12 @@ def _add_select_all_tri(layout, checkboxes: list[TriCheckBox], cols: int = 1) ->
 
 def _compute_op_status(distro: LinuxDistroHelper, aur_helper_installed: bool, system_default_variant: str | None,
                        installed_kernels: set | None = None) -> dict[str, bool]:
-    import pwd as _pwd
-
     status: dict[str, bool] = {}
 
     try:
         target = S.effective_shell
         binary = distro.get_shell_binary_name(target)
-        current = _pwd.getpwnam(_USER).pw_shell
+        current = pwd.getpwnam(_USER).pw_shell
         status["shell_ok"] = (Path(current).name == binary)
     except (KeyError, OSError):
         status["shell_ok"] = False
@@ -260,14 +256,12 @@ def _build_op_text(distro: LinuxDistroHelper, session: str | None = None, aur_he
         if op_status is not None:
             op_status.setdefault("aur_helper_installed", aur_helper_installed)
 
-    _installed_helper_for_update = None
+    _installed_helper_for_update: str | None = None
     _installed_helpers_for_cache: list[str] = []
     if distro.has_aur:
-        for _candidate in ("paru", "yay"):
-            if _is_helper_present(distro, _candidate):
-                if _installed_helper_for_update is None:
-                    _installed_helper_for_update = _candidate
-                _installed_helpers_for_cache.append(_candidate)
+        _present = [c for c in ("paru", "yay") if _is_helper_present(distro, c)]
+        _installed_helpers_for_cache = list(_present)
+        _installed_helper_for_update = helper if helper in _present else (_present[0] if _present else None)
         if aur_helper_override and aur_helper_override not in _installed_helpers_for_cache:
             _installed_helpers_for_cache.append(aur_helper_override)
 
@@ -279,6 +273,7 @@ def _build_op_text(distro: LinuxDistroHelper, session: str | None = None, aur_he
         session = distro.detect_session() or tr("current session")
 
     pm_name = distro.pkg_manager_name()
+    _fw_backend = S.firewall_config.get("backend") or distro.get_firewall_service_name()
     cron_svc = distro.get_cron_service_name()
 
     cpu_vendor = LinuxDistroHelper.detect_cpu_vendor() or "unknown"
@@ -412,21 +407,25 @@ def _build_op_text(distro: LinuxDistroHelper, session: str | None = None, aur_he
             "enable_firewall": (
                 tr("Initialise firewall (Install '{pkgs}'. "
                    "Enable & start '{svc}.service' and apply rules.)",
-                   pkgs=pkglist(distro.get_firewall_packages), svc=distro.get_firewall_service_name()),
+                   pkgs=", ".join(distro.get_firewall_packages_for(_fw_backend)) or "—", svc=_fw_backend),
                 _tip("enable_firewall")),
             "enable_fstrim_timer": (tr("Enable periodic SSD TRIM (Enable & start 'fstrim.timer')"),
                                     _tip("enable_fstrim_timer")),
             "remove_orphaned_packages": (tr("Remove orphaned package(s) (and unused Flatpak runtimes if installed)"),
                                          _tip("remove_orphaned_packages")),
-            "clean_cache": (tr("Clean cache (for '{pm_name}'{extra})", pm_name=pm_name, extra=(
-                            (", '" + "', '".join(_installed_helpers_for_cache[:-1]) + "' and '" +
-                               _installed_helpers_for_cache[
-                                   -1] + "'" if len(_installed_helpers_for_cache) > 1 else (
-                " and '" + _installed_helpers_for_cache[0] + "'"
-                if _installed_helpers_for_cache else "")))), _tip("clean_cache")),
+            "clean_cache": (tr("Clean cache (for '{pm_name}'{extra})", pm_name=pm_name,
+                               extra=_quoted_helper_list(_installed_helpers_for_cache)), _tip("clean_cache")),
             "clean_journal_logs": (
                 tr("Clean systemd journal logs (Limit size to 100M using 'sudo journalctl --vacuum-size=100M')"),
                 _tip("clean_journal_logs"))}
+
+
+def _quoted_helper_list(names: list[str]) -> str:
+    if not names:
+        return ""
+    if len(names) == 1:
+        return f" and '{names[0]}'"
+    return ", '" + "', '".join(names[:-1]) + f"' and '{names[-1]}'"
 
 
 def _read_import_file(_parent, path: str) -> list[str] | None:
@@ -586,7 +585,7 @@ class PackageVerifierThread(QThread):
                     cmd = ["dnf", "info", _pkg]
                 elif fam == "amazon2":
                     cmd = ["yum", "info", _pkg]
-                elif fam == "suse":
+                elif fam in ("suse", "suse-immutable"):
                     cmd = ["zypper", "info", _pkg]
                 elif fam == "void":
                     cmd = ["xbps-query", "-R", _pkg]
@@ -604,7 +603,10 @@ class PackageVerifierThread(QThread):
                 if cmd is None: return _pkg, True
 
                 try:
-                    res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5)
+                    res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
+                                         check=False)
+                    if fam in ("suse", "suse-immutable"):
+                        return _pkg, res.returncode != 104
                     return _pkg, (res.returncode == 0)
                 except (OSError, subprocess.SubprocessError):
                     return _pkg, True
