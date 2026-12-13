@@ -10,13 +10,14 @@ import subprocess
 import threading
 import time
 from pathlib import Path
-from typing import Any, Callable
+from collections.abc import Callable
+from typing import Any, ClassVar
 
 from constants import USER_SHELLS, ARCH_KERNEL_VARIANTS, PKG_NAME_RE
 from state import logger
 from translations import tr
 
-__all__ = ["ARCH_KERNEL_VARIANTS", "SESSIONS", "USER_SHELLS", "LinuxDistroHelper", "distro_family", "is_valid_pkg_name", "_SBIN_DIRS", "_which"]
+__all__ = ["ARCH_KERNEL_VARIANTS", "SESSIONS", "USER_SHELLS", "LinuxDistroHelper", "is_valid_pkg_name", "_SBIN_DIRS", "_which"]
 
 _MIN_PARALLEL = 5
 _INSTALLED_TTL = 30.0
@@ -30,6 +31,7 @@ def _which(name: str) -> str | None:
         return found
     extra = os.pathsep.join(d for d in _SBIN_DIRS if os.path.isdir(d))
     return shutil.which(name, path=extra) if extra else None
+
 
 _DISTROS_ARCH = {"arch", "manjaro", "garuda", "endeavouros", "omarchy", "archman", "rebornos", "cachyos", "artix",
                  "arcolinux", "blendos", "crystal", "archcraft", "archbang", "archlabs", "steamos", "parabola",
@@ -530,9 +532,6 @@ def _kernel_tag(release: str) -> str | None:
     return None
 
 
-def distro_family(distro_id: str) -> str: return _DISTRO_FAMILY_MAP.get(distro_id, distro_id)
-
-
 def _lookup(table: dict[Any, list[Any]], family: str) -> list[Any]:
     result: list[Any] | None = table.get(family)
     if result is not None:
@@ -567,7 +566,6 @@ class LinuxDistroHelper:
 
     def __init__(self) -> None:
         self.distro_id_raw, self.distro_pretty_name, self.distro_version_id, self._id_like = self._read_os_release()
-        self.distro_id = self.distro_id_raw
         self._installed_names: frozenset[str] | None = None
         self._installed_ts: float = 0.0
         self._installed_lock = threading.Lock()
@@ -677,9 +675,11 @@ class LinuxDistroHelper:
             if any("tumbleweed" in tok or "slowroll" in tok for tok in ident):
                 self._update = "sudo zypper --non-interactive --gpg-auto-import-keys dup"
 
-    def family(self) -> str: return self._family
+    def family(self) -> str:
+        return self._family
 
-    def pkg_manager_name(self) -> str: return _PKG_MGR_NAME.get(self.family(), "unknown")
+    def pkg_manager_name(self) -> str:
+        return _PKG_MGR_NAME.get(self.family(), "unknown")
 
     _UNSUPPORTED_FAMILIES = frozenset({"unknown", "suse-immutable", "fedora-atomic"})
 
@@ -801,8 +801,11 @@ class LinuxDistroHelper:
 
         return [pkg for pkg in packages if not results[pkg]]
 
-    def get_pkg_install_cmd(self, package: str) -> str: return self._install.format(p=shlex.quote(package))
-    def get_update_system_cmd(self)             -> str: return self._update
+    def get_pkg_install_cmd(self, package: str) -> str:
+        return self._install.format(p=shlex.quote(package))
+
+    def get_update_system_cmd(self)             -> str:
+        return self._update
 
     def get_update_steps(self) -> list[tuple[str, bool]]:
         if self.family() == "debian":
@@ -810,10 +813,14 @@ class LinuxDistroHelper:
             if sep:
                 return [(refresh, True), (upgrade, False)]
         return [(self._update, False)]
-    def get_clean_cache_cmd(self)               -> str: return self._clean
-    def get_find_orphans_cmd(self)              -> str: return self._orphans
 
-    _DIRECT_ORPHAN_REMOVAL: dict[str, str] = {
+    def get_clean_cache_cmd(self)               -> str:
+        return self._clean
+
+    def get_find_orphans_cmd(self)              -> str:
+        return self._orphans
+
+    _DIRECT_ORPHAN_REMOVAL: ClassVar[dict[str, str]] = {
         "solus": "sudo eopkg remove-orphans -y",
         "fedora": "sudo dnf autoremove -y",
         "void": "sudo xbps-remove -oy",
@@ -893,8 +900,10 @@ class LinuxDistroHelper:
                 tag = _kernel_tag(kv)
                 return f"linux-{tag}-headers" if tag in ("hardened", "lts", "zen", "rt", "xanmod", "cachyos") \
                     else "linux-headers"
-            if fam == "debian":  return f"linux-headers-{kv}"
-            if fam in ("fedora", "amazon2", "fedora-atomic"): return f"kernel-devel-{kv}"
+            if fam == "debian":
+                return f"linux-headers-{kv}"
+            if fam in ("fedora", "amazon2", "fedora-atomic"):
+                return f"kernel-devel-{kv}"
             if fam in ("suse", "suse-immutable"):
                 flavor = kv.rsplit("-", 1)[-1]
                 return f"kernel-{flavor}-devel" if flavor in ("default", "azure", "rt", "64kb", "longterm") \
@@ -907,7 +916,8 @@ class LinuxDistroHelper:
                 return f"linux-{flavor}-dev" if flavor in _ALPINE_FLAVORS else "linux-headers"
             if fam == "solus":
                 return "linux-lts-headers" if _kernel_tag(kv) == "lts" else "linux-current-headers"
-            if fam == "gentoo":  return "sys-kernel/linux-headers"
+            if fam == "gentoo":
+                return "sys-kernel/linux-headers"
         except Exception as exc:
             logger.error("kernel headers pkg: %s", exc)
         return self._kernel_pkg
@@ -1163,10 +1173,17 @@ class LinuxDistroHelper:
         pkg = self.get_shell_package_name(shell_name)
         return _SHELL_BINARIES.get(pkg, pkg)
 
-    def get_ssh_packages(self)       -> list[Any]: return _lookup(_SSH_PKGS, self.family())
-    def get_samba_packages(self)     -> list[Any]: return _lookup(_SAMBA_PKGS, self.family())
-    def get_bluetooth_packages(self) -> list[Any]: return _lookup(_BT_PKGS, self.family())
-    def get_cron_packages(self)      -> list[Any]: return _lookup(_CRON_PKGS, self.family())
+    def get_ssh_packages(self)       -> list[Any]:
+        return _lookup(_SSH_PKGS, self.family())
+
+    def get_samba_packages(self)     -> list[Any]:
+        return _lookup(_SAMBA_PKGS, self.family())
+
+    def get_bluetooth_packages(self) -> list[Any]:
+        return _lookup(_BT_PKGS, self.family())
+
+    def get_cron_packages(self)      -> list[Any]:
+        return _lookup(_CRON_PKGS, self.family())
 
     @staticmethod
     def init_system() -> str:
@@ -1200,30 +1217,39 @@ class LinuxDistroHelper:
             return "cups"
         return "cupsd" if os.path.isfile("/etc/init.d/cupsd") else "cups"
 
-    def get_ssh_service_name(self)   -> str: return _SSH_SVC.get(self.family())   or _SSH_SVC[None]
+    def get_ssh_service_name(self)   -> str:
+        return _SSH_SVC.get(self.family())   or _SSH_SVC[None]
+
     def get_samba_service_name(self) -> str:
         if self.distro_id_raw == "artix":
             return "smbd"
         return _SAMBA_SVC.get(self.family()) or _SAMBA_SVC[None]
-    def get_cron_service_name(self)  -> str: return _CRON_SVC.get(self.family())  or _CRON_SVC[None]
 
-    _FIREWALL_PKGS: dict = {
+    def get_cron_service_name(self)  -> str:
+        return _CRON_SVC.get(self.family())  or _CRON_SVC[None]
+
+    _FIREWALL_PKGS: ClassVar[dict] = {
         "debian": ["ufw"], "arch": ["ufw"], "void": ["ufw"], "gentoo": ["net-firewall/ufw"],
         "fedora": ["firewalld"], "fedora-atomic": ["firewalld"], "amazon2": ["firewalld"],
         "suse": ["firewalld"], "suse-immutable": ["firewalld"],
         "alpine": ["ufw"], "solus": ["ufw"], "nixos": ["ufw"], "slackware": [], None: ["ufw"],
     }
-    _FIREWALL_SVC: dict = {"fedora": "firewalld", "fedora-atomic": "firewalld", "amazon2": "firewalld",
+    _FIREWALL_SVC: ClassVar[dict] = {"fedora": "firewalld", "fedora-atomic": "firewalld", "amazon2": "firewalld",
                            "suse": "firewalld", "suse-immutable": "firewalld", None: "ufw"}
 
-    _FIREWALL_PKGS_BY_BACKEND: dict[str, dict] = {
+    _FIREWALL_PKGS_BY_BACKEND: ClassVar[dict[str, dict]] = {
         "ufw":       {"gentoo": ["net-firewall/ufw"], "slackware": [], None: ["ufw"]},
         "firewalld": {"gentoo": ["net-firewall/firewalld"], "slackware": [], None: ["firewalld"]},
     }
 
-    def get_firewall_packages(self) -> list[Any]: return _lookup(self._FIREWALL_PKGS, self.family())
-    def get_firewall_service_name(self) -> str: return self._FIREWALL_SVC.get(self.family()) or self._FIREWALL_SVC[None]
-    def firewall_supported(self) -> bool: return bool(self.get_firewall_packages())
+    def get_firewall_packages(self) -> list[Any]:
+        return _lookup(self._FIREWALL_PKGS, self.family())
+
+    def get_firewall_service_name(self) -> str:
+        return self._FIREWALL_SVC.get(self.family()) or self._FIREWALL_SVC[None]
+
+    def firewall_supported(self) -> bool:
+        return bool(self.get_firewall_packages())
 
     def get_firewall_packages_for(self, backend: str) -> list[Any]:
         table = self._FIREWALL_PKGS_BY_BACKEND.get((backend or "").strip().lower())
@@ -1231,13 +1257,13 @@ class LinuxDistroHelper:
             return self.get_firewall_packages()
         return _lookup(table, self.family())
 
-    _NTP_PKGS: dict = {
+    _NTP_PKGS: ClassVar[dict] = {
         "debian": ["systemd-timesyncd"], "arch": [], "fedora": ["chrony"], "fedora-atomic": [], "amazon2": ["chrony"],
         "suse": ["chrony"], "suse-immutable": ["chrony"], "void": ["chrony"], "alpine": ["chrony"],
         "gentoo": ["net-misc/chrony"], "solus": ["chrony"], "nixos": [], "slackware": [], None: [],
     }
 
-    _NTP_SVC: dict[str, str] = {
+    _NTP_SVC: ClassVar[dict[str, str]] = {
         "debian": "systemd-timesyncd", "arch": "systemd-timesyncd", "nixos": "systemd-timesyncd",
         "fedora": "chronyd", "fedora-atomic": "chronyd", "amazon2": "chronyd", "suse": "chronyd",
         "suse-immutable": "chronyd", "solus": "chronyd", "gentoo": "chronyd", "void": "chronyd",
@@ -1267,10 +1293,17 @@ class LinuxDistroHelper:
             return True
         return bool(_which("timedatectl") or _which("chronyd") or _which("chronyc"))
 
-    def get_printer_packages(self) -> list[Any]: return _lookup(_PRINTER_PKGS, self.family())
-    def get_at_packages(self)      -> list[Any]: return _lookup(_AT_PKGS, self.family())
-    def get_flatpak_packages(self) -> list[Any]: return _lookup(_FLATPAK_PKGS, self.family())
-    def get_snap_packages(self)    -> list[Any]: return _lookup(_SNAP_PKGS, self.family())
+    def get_printer_packages(self) -> list[Any]:
+        return _lookup(_PRINTER_PKGS, self.family())
+
+    def get_at_packages(self)      -> list[Any]:
+        return _lookup(_AT_PKGS, self.family())
+
+    def get_flatpak_packages(self) -> list[Any]:
+        return _lookup(_FLATPAK_PKGS, self.family())
+
+    def get_snap_packages(self)    -> list[Any]:
+        return _lookup(_SNAP_PKGS, self.family())
 
     @staticmethod
     def flatpak_add_flathub() -> str:
@@ -1443,9 +1476,7 @@ class LinuxDistroHelper:
                         continue
                     mp = Path(_unescape_mount_field(parts[1]))
                     fstype = parts[2].lower() if len(parts) >= 3 else ""
-                    if fstype in ("vfat", "fat", "fat32", "msdos", "exfat"):
-                        _add(mp)
-                    elif mp.name in ("efi", "esp", "boot") or str(mp) in ("/efi", "/boot/efi", "/esp"):
+                    if fstype in ("vfat", "fat", "fat32", "msdos", "exfat") or mp.name in ("efi", "esp", "boot") or str(mp) in ("/efi", "/boot/efi", "/esp"):
                         _add(mp)
         except OSError:
             pass

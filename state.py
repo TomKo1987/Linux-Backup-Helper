@@ -127,6 +127,7 @@ def _make_logger(name: str) -> logging.Logger:
 
 logger = _make_logger("backup_helper")
 
+
 def _build_text_replacements() -> tuple[tuple["re.Pattern[str]", str], ...]:
     repl: list[tuple[re.Pattern[str], str]] = []
     home = _HOME.as_posix().rstrip("/")
@@ -186,9 +187,11 @@ def apply_replacements(text: str) -> str:
 
 _invalidate_hooks: list = []
 
+
 def register_invalidate_hook(hook) -> None:
     if hook not in _invalidate_hooks:
         _invalidate_hooks.append(hook)
+
 
 def invalidate_tooltip_cache() -> None:
     for hook in _invalidate_hooks:
@@ -412,13 +415,13 @@ def _parse_profile_data(path: Path, data: dict) -> tuple[dict, bool]:
     if not isinstance(raw_entries, list):
         raw_entries = []
     new_entries = [e for raw in raw_entries if (e := _parse_entry(raw)) is not None]
-    new_mount = [o for o in data.get("mount_options", []) if isinstance(o, dict)]
 
     def _as_list(key: str) -> list:
         v = data.get(key)
         return v if isinstance(v, list) else []
 
-    new_sm_ops = _as_list("system_manager_operations")
+    new_mount = [o for o in _as_list("mount_options") if isinstance(o, dict)]
+    new_sm_ops = [op for op in _as_list("system_manager_operations") if isinstance(op, str)]
     new_sys_files = _as_list("dotfiles")
     new_basic = _norm_pkgs(_as_list("basic_packages"))
     new_aur = _norm_pkgs(_as_list("aur_packages"))
@@ -452,9 +455,15 @@ def _parse_profile_data(path: Path, data: dict) -> tuple[dict, bool]:
 
     new_notes = str(data.get("notes", ""))
 
-    new_firewall_config = data.get("firewall_config", {})
-    if not isinstance(new_firewall_config, dict):
-        new_firewall_config = {}
+    raw_firewall = data.get("firewall_config", {})
+    if not isinstance(raw_firewall, dict):
+        raw_firewall = {}
+    raw_backend = raw_firewall.get("backend", "")
+    raw_rules = raw_firewall.get("rules", [])
+    new_firewall_config = {
+        "backend": raw_backend if raw_backend in ("ufw", "firewalld") else "",
+        "rules": [r for r in raw_rules if isinstance(r, dict)] if isinstance(raw_rules, list) else [],
+    }
 
     fields = {
         "profile_name": new_name,

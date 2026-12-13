@@ -13,6 +13,8 @@ import time
 import ssl
 import urllib.error
 import urllib.request
+from collections.abc import Callable
+from typing import ClassVar
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -26,8 +28,11 @@ from PyQt6.QtWidgets import (
 from dotfiles_manager import first_path
 from firewall_rules import build_firewalld_commands, build_ufw_commands
 from linux_distro_helper import LinuxDistroHelper, ARCH_KERNEL_VARIANTS, _which
-from privileged import SudoSession, clean_env, pw_stdin as _pw_bytes, sudo_prefix as _sudo_prefix, zero_buffer as _zero
+from privileged import (
+    SudoSession, clean_env, priv_tool, pw_stdin as _pw_bytes, sudo_prefix as _sudo_prefix, zero_buffer as _zero,
+)
 from state import (S, _HOME, _USER, logger, apply_replacements, _ANSI_RE, active_pkg_names, active_dotfiles)
+from sudo_password import SecureString
 from themes import current_theme, font_sz
 from translations import tr
 from ui_utils import fit_button_width, _StandardKeysMixin
@@ -78,7 +83,8 @@ _PKG_LOCK_INFO: tuple[tuple[str, str, str], ...] = (
 )
 
 
-class _Status: PENDING, IN_PROGRESS, SUCCESS, WARNING, ERROR = ("pending", "in_progress", "success", "warning", "error")
+class _Status:
+    PENDING, IN_PROGRESS, SUCCESS, WARNING, ERROR = ("pending", "in_progress", "success", "warning", "error")
 
 
 _REFLECTOR_SAFE_IDS = frozenset({
@@ -140,7 +146,7 @@ def _limine_set_default(text: str, kernel_pkg: str) -> "str | None":
     top = 0
     cur_top = 0
     cur_depth = 0
-    found: "int | None" = None
+    found: int | None = None
     for ln in lines:
         m = head_re.match(ln)
         if m:
@@ -163,8 +169,8 @@ def _limine_set_default(text: str, kernel_pkg: str) -> "str | None":
 
 def _syslinux_set_default(text: str, kernel_pkg: str) -> "str | None":
     rx = _kernel_image_re(kernel_pkg)
-    label: "str | None" = None
-    cur: "str | None" = None
+    label: str | None = None
+    cur: str | None = None
     for ln in text.splitlines():
         m = re.match(r"^\s*label\s+(\S+)", ln, re.IGNORECASE)
         if m:
@@ -181,7 +187,7 @@ def _syslinux_set_default(text: str, kernel_pkg: str) -> "str | None":
 
 def _lilo_set_default(text: str, kernel_pkg: str) -> "str | None":
     rx = _kernel_image_re(kernel_pkg)
-    label: "str | None" = None
+    label: str | None = None
     image_matches = False
     in_image = False
     for ln in text.splitlines():
@@ -220,23 +226,24 @@ def _efibootmgr_new_order(listing: str, kernel_pkg: str) -> "tuple[str | None, s
     return ",".join([num] + [x for x in order if x != num]), num
 
 
-_FONT_MONO = "DejaVu Sans Mono, Noto Sans Mono"
-_FONT_SANS = "Hack, Noto Serif, monospace"
+_FONT_MONO = "DejaVu Sans Mono, Noto Sans Mono, monospace"
+_FONT_ALT = "Hack, DejaVu Sans Mono, Noto Sans Mono, monospace"
 
 
 class _Style:
-    KIND_CFG: dict[str, tuple] = {"operation": (_FONT_MONO, 16, 1.2, "info"), "info": (_FONT_MONO, 15, 1.0, "success"),
-                                  "subprocess":(_FONT_SANS, 13, 0.85, "text"), "success": (_FONT_MONO, 15, 1.0, "success"),
+    KIND_CFG: ClassVar[dict[str, tuple]] = {"operation": (_FONT_MONO, 16, 1.2, "info"), "info": (_FONT_MONO, 15, 1.0, "success"),
+                                  "subprocess":(_FONT_ALT, 13, 0.85, "text"), "success": (_FONT_MONO, 15, 1.0, "success"),
                                   "warning": (_FONT_MONO, 15, 1.0, "warning"), "error": (_FONT_MONO, 15, 1.0, "error"),
-                                  "dimmed": (_FONT_SANS, 12, 0.95, "muted")}
+                                  "dimmed": (_FONT_ALT, 12, 0.95, "muted")}
 
-    STATUS_CFG: dict[str, tuple] = {_Status.SUCCESS: ("success", "dialog-ok-apply"), _Status.ERROR: ("error", "dialog-error"),
+    STATUS_CFG: ClassVar[dict[str, tuple]] = {_Status.SUCCESS: ("success", "dialog-ok-apply"), _Status.ERROR: ("error", "dialog-error"),
                                     _Status.WARNING: ("warning", "dialog-warning"),  _Status.IN_PROGRESS: ("info", "media-playback-start")}
 
     @classmethod
     def style_str(cls, kind: str) -> str:
         cfg = cls.KIND_CFG.get(kind)
-        if not cfg: return ""
+        if not cfg:
+            return ""
         font, size, lh, ck = cfg
         theme = current_theme()
         color = theme.get(ck, theme["text"])
@@ -418,7 +425,9 @@ class SystemManagerDialog(_StandardKeysMixin, QDialog):
                 if needle in text:
                     self._show_db_lock_error(pm_name, hint)
                     return
-        if kind == "finish": self._show_completion(); return
+        if kind == "finish":
+            self._show_completion()
+            return
         if kind in _Style.KIND_CFG:
             self._append_html(text if ("<span " in text or "<p " in text) else _fmt_html(text, kind))
 
@@ -429,11 +438,14 @@ class SystemManagerDialog(_StandardKeysMixin, QDialog):
             logger.error("on_task_list: %s", exc)
 
     def on_task_status(self, task_id: str, status: str) -> None:
-        if status in (_Status.ERROR, _Status.WARNING): self._has_error = True
-        if self._task_status.get(task_id) == status: return
+        if status in (_Status.ERROR, _Status.WARNING):
+            self._has_error = True
+        if self._task_status.get(task_id) == status:
+            return
         self._task_status[task_id] = status
         cfg = _Style.STATUS_CFG.get(status)
-        if not cfg: return
+        if not cfg:
+            return
         colour = current_theme()[cfg[0]]
         for i in range(self._checklist.count()):
             item = self._checklist.item(i)
@@ -447,7 +459,8 @@ class SystemManagerDialog(_StandardKeysMixin, QDialog):
                 break
 
     def mark_done(self, failed_count: int = 0) -> None:
-        if self._done: return
+        if self._done:
+            return
         if failed_count:
             self._fail_lbl.setText(tr(" ⚠️ Failed authentication attempts: {n}", n=failed_count))
         self._fail_lbl.setVisible(bool(failed_count))
@@ -489,13 +502,15 @@ class SystemManagerDialog(_StandardKeysMixin, QDialog):
         self._checklist.setFixedHeight(max(h, 40) if n else 40)
 
     def _append_html(self, html: str) -> None:
-        if not html: return
+        if not html:
+            return
         try:
             cur = self._text_edit.textCursor()
             cur.movePosition(QTextCursor.MoveOperation.End)
             cur.insertHtml(html)
             self._text_edit.setTextCursor(cur)
-            if sb := self._text_edit.verticalScrollBar(): sb.setValue(sb.maximum())
+            if sb := self._text_edit.verticalScrollBar():
+                sb.setValue(sb.maximum())
         except Exception as exc:
             logger.error("_append_html: %s", exc)
 
@@ -526,7 +541,8 @@ class SystemManagerDialog(_StandardKeysMixin, QDialog):
         self.cancelRequested.emit()
 
     def _show_completion(self) -> None:
-        if self._done or self._auth_failed: return
+        if self._done or self._auth_failed:
+            return
         t = current_theme()
         err = self._has_error
         colour = t["warning" if err else "success"]
@@ -600,7 +616,6 @@ class SystemManagerThread(QThread):
 
     def __init__(self, sudo_password, distro: LinuxDistroHelper | None = None) -> None:
         super().__init__()
-        from sudo_password import SecureString
         self._pw = sudo_password if isinstance(sudo_password, SecureString) else SecureString(sudo_password or "")
         self._stop = threading.Event()
         self._enabled_tasks: dict[str, tuple] = {}
@@ -614,7 +629,8 @@ class SystemManagerThread(QThread):
         self._pkg_cache: _PackageCache | None = _PackageCache(distro) if distro is not None else None
 
     @property
-    def terminated(self) -> bool: return self._stop.is_set()
+    def terminated(self) -> bool:
+        return self._stop.is_set()
 
     @terminated.setter
     def terminated(self, v: bool) -> None:
@@ -628,14 +644,18 @@ class SystemManagerThread(QThread):
         try:
             self.thread_started.emit()
             self._prepare_tasks()
-            if self.terminated: return
-            if not self._verify_sudo(): self.passwordFailed.emit(); return
+            if self.terminated:
+                return
+            if not self._verify_sudo():
+                self.passwordFailed.emit()
+                return
             self.passwordSuccess.emit()
             if self._pw:
                 SudoSession.instance().attach(self._pw)
             LinuxDistroHelper.set_privileged_reader(self._read_file_sudo)
             LinuxDistroHelper.invalidate_boot_caches()
-            if not self.terminated: self._run_all_tasks()
+            if not self.terminated:
+                self._run_all_tasks()
         except Exception as exc:
             try:
                 self.outputReceived.emit(tr("Critical error: {exc}", exc=exc), "error")
@@ -712,7 +732,7 @@ class SystemManagerThread(QThread):
     _PRINTER_OPTIONAL: tuple[str, ...] = ("system-config-printer", "app-admin/system-config-printer", "gutenprint",
                                           "printer-driver-gutenprint", "net-print/gutenprint")
 
-    _OPTIONAL_SVC_PKGS: dict[str, tuple[str, ...]] = {
+    _OPTIONAL_SVC_PKGS: ClassVar[dict[str, tuple[str, ...]]] = {
         "cups": _PRINTER_OPTIONAL,
         "cupsd": _PRINTER_OPTIONAL,
         "bluetooth": ("bluez-tools",),
@@ -726,10 +746,11 @@ class SystemManagerThread(QThread):
         "enable_ntp_sync", "enable_firewall", "enable_fstrim_timer")
 
     def _service_tasks(self) -> dict:
-        if not self.distro: return {}
+        if not self.distro:
+            return {}
         d = self.distro
         printer_svc = d.get_printer_service_name()
-        specs = {"enable_printer_support": (tr("Initialising printer support…"), printer_svc, d.get_printer_packages),
+        specs: dict[str, tuple[str, str, Callable[[], list]]] = {"enable_printer_support": (tr("Initialising printer support…"), printer_svc, d.get_printer_packages),
                  "enable_ssh_service": (tr("Initialising SSH server…"), d.get_ssh_service_name(), d.get_ssh_packages),
                  "enable_samba_network_filesharing": (tr("Initialising Samba…"), d.get_samba_service_name(),
                                                       d.get_samba_packages),
@@ -739,7 +760,7 @@ class SystemManagerThread(QThread):
                                            d.get_cron_packages),
                  "enable_ntp_sync": (tr("Initialising {svc}…", svc=d.get_ntp_service_name()), d.get_ntp_service_name(),
                                      d.get_ntp_packages),
-                 "enable_fstrim_timer": (tr("Enabling SSD TRIM (fstrim.timer)…"), "fstrim.timer", lambda: [])}
+                 "enable_fstrim_timer": (tr("Enabling SSD TRIM (fstrim.timer)…"), "fstrim.timer", list)}
         if d.get_snap_packages():
             specs["install_snap"] = (tr("Installing Snap…"), "snapd", d.get_snap_packages)
         if d.firewall_supported() or S.firewall_config.get("backend"):
@@ -748,9 +769,11 @@ class SystemManagerThread(QThread):
             specs["enable_firewall"] = (tr("Initialising firewall…"), fw_backend, lambda: fw_pkgs)
 
         ordered = [k for k in self._SERVICE_TASK_ORDER if k in specs]
-        return {
-            k: (specs[k][0], lambda key=k, s=specs[k][1], p=specs[k][2]: self._run_service_task(key, s, p()))
-            for k in ordered}
+
+        def _make_task(key: str, service: str, packages_fn: Callable[[], list]):
+            return lambda: self._run_service_task(key, service, packages_fn())
+
+        return {k: (specs[k][0], _make_task(k, specs[k][1], specs[k][2])) for k in ordered}
 
     def _run_service_task(self, key: str, service: str, packages: list) -> bool | str:
         if key == "enable_ntp_sync":
@@ -832,11 +855,10 @@ class SystemManagerThread(QThread):
             cmd = self._inject(list(cmd))
 
         pw_to_send = None
-        if self._pw and isinstance(cmd, list):
-            if cmd[:2] == ["sudo", "-S"] or cmd[:1] in (["yay"], ["paru"]):
-                pw_to_send = self._pw
-                if cmd[:1] in (["yay"], ["paru"]) and not any(a.startswith("--sudoflags=") for a in cmd):
-                    cmd.append("--sudoflags=-S")
+        if self._pw and isinstance(cmd, list) and (cmd[:2] == ["sudo", "-S"] or cmd[:1] in (["yay"], ["paru"])):
+            pw_to_send = self._pw
+            if cmd[:1] in (["yay"], ["paru"]) and not any(a.startswith("--sudoflags=") for a in cmd):
+                cmd.append("--sudoflags=-S")
 
         if not stream:
             input_data = _pw_bytes(pw_to_send) if pw_to_send else None
@@ -848,7 +870,8 @@ class SystemManagerThread(QThread):
                     capture_output=True,
                     env=self._env_snapshot,
                     timeout=timeout,
-                    cwd=cwd
+                    cwd=cwd,
+                    check=False,
                 )
 
                 return SimpleNamespace(
@@ -1116,7 +1139,8 @@ class SystemManagerThread(QThread):
         except OSError:
             pass
 
-        t_out.join(3); t_err.join(3)
+        t_out.join(3)
+        t_err.join(3)
         try:
             if proc.stdout:
                 proc.stdout.close()
@@ -1143,13 +1167,12 @@ class SystemManagerThread(QThread):
         except OSError:
             pass
 
-    def _emit_result(self, ok: bool, msg_ok: str, msg_err: str):
+    def _emit_result(self, ok: bool, msg_ok: str, msg_err: str) -> None:
         self.outputReceived.emit(msg_ok if ok else msg_err, "success" if ok else "error")
 
     def _verify_sudo(self) -> bool:
         self.outputReceived.emit(tr("Verifying sudo access…"), "operation")
 
-        from privileged import priv_tool
         if priv_tool() is None:
             self.outputReceived.emit(
                 tr("Neither 'sudo' nor 'doas' is installed — administrator rights cannot be obtained."), "error")
@@ -1171,7 +1194,8 @@ class SystemManagerThread(QThread):
     def _install_pkg(self, name: str, label: str | None = None) -> bool:
         if label is None:
             label = tr("Package")
-        if not self.distro or not self._pkg_cache: return False
+        if not self.distro or not self._pkg_cache:
+            return False
         self.outputReceived.emit(tr("Installing {label}: {name}", label=label, name=name), "info")
         if self._pkg_cache.is_installed(name):
             self.outputReceived.emit(tr("{name} already installed", name=name), "success")
@@ -1227,7 +1251,8 @@ class SystemManagerThread(QThread):
             return pkgs
         still_missing = self.distro.filter_not_installed(pkgs, refresh=True)
         for p in pkgs:
-            if p not in still_missing and self._pkg_cache: self._pkg_cache.mark_installed(p)
+            if p not in still_missing and self._pkg_cache:
+                self._pkg_cache.mark_installed(p)
         failed = []
         if still_missing:
             self.outputReceived.emit(tr("Some packages were not installed — trying them individually…"), "warning")
@@ -1237,7 +1262,8 @@ class SystemManagerThread(QThread):
                     break
                 single_fn(pkg)
                 if self.distro.package_is_installed(pkg, allow_bulk=False):
-                    if self._pkg_cache: self._pkg_cache.mark_installed(pkg)
+                    if self._pkg_cache:
+                        self._pkg_cache.mark_installed(pkg)
                 else:
                     failed.append(pkg)
             self._invalidate_pkg_cache()
@@ -1288,14 +1314,18 @@ class SystemManagerThread(QThread):
                     tr("AUR helper '{helper}' is not installed — cannot install {label}s. "
                     "Enable 'Install AUR helper' first.", helper=helper, label=label), "error")
                 return False
+
             def bulk(b):
                 return self._exec([helper, "-S", "--needed", "--noconfirm", *b], stream=True)
+
             def single(_p):
                 return self._exec([helper, "-S", "--needed", "--noconfirm", _p], stream=True)
         else:
             _distro = self.distro
+
             def bulk(b):
                 return self._exec(_distro.get_batch_install_cmd(b), stream=True)
+
             def single(p_):
                 return self._exec(_distro.get_pkg_install_cmd(p_), stream=True)
 
@@ -1325,7 +1355,9 @@ class SystemManagerThread(QThread):
             name = drive.get("drive_name", "?")
             self.outputReceived.emit(tr("Mounting drive: '{name}'…", name=name), "info")
             ok, err = mount_drive(drive)
-            if not ok: self.outputReceived.emit(tr("Failed to mount '{name}': {err}", name=name, err=err), "error"); return False
+            if not ok:
+                self.outputReceived.emit(tr("Failed to mount '{name}': {err}", name=name, err=err), "error")
+                return False
             self.outputReceived.emit(tr("Mounted '{name}'", name=name), "success")
 
         overall = True
@@ -1357,8 +1389,12 @@ class SystemManagerThread(QThread):
                         self.outputReceived.emit(tr("Cannot create directory: {dst_dir}", dst_dir=dst_dir), "error")
                         overall = False
                         continue
-                    cmd = ["sudo", "cp"] + (["-r", "-P", "-T"] if src_is_dir else []) + [src, dst]
-                    copied = self._exec(cmd, stream=True).returncode == 0
+                    if src_is_dir:
+                        copied = (self._exec(["sudo", "mkdir", "-p", dst]).returncode == 0
+                                  and self._exec(["sudo", "cp", "-RPp", src.rstrip("/") + "/.", dst],
+                                                 stream=True).returncode == 0)
+                    else:
+                        copied = self._exec(["sudo", "cp", "-p", src, dst], stream=True).returncode == 0
             if copied:
                 self.outputReceived.emit(tr("Copied successfully:\n'{src}' 󰧂 '{dst}'", src=src, dst=dst), "success")
             else:
@@ -1387,12 +1423,15 @@ class SystemManagerThread(QThread):
                 with urllib.request.urlopen(url, timeout=5, context=SystemManagerThread.ssl_context()) as r:
                     if r.status == 200:
                         code = r.read().decode().strip().upper()
-                        if len(code) == 2 and code.isalpha(): return code
-            except (urllib.error.URLError, TimeoutError, OSError, ssl.SSLError): continue
+                        if len(code) == 2 and code.isalpha():
+                            return code
+            except (urllib.error.URLError, TimeoutError, OSError, ssl.SSLError):
+                continue
         return ""
 
     def _update_mirrors(self) -> bool | str:
-        if not self.distro: return False
+        if not self.distro:
+            return False
         if self.distro.family() != "arch":
             self.outputReceived.emit(tr("Mirror update is only supported on Arch Linux"), "info")
             return True
@@ -1429,7 +1468,8 @@ class SystemManagerThread(QThread):
             self._exec(["sudo", "cp", "-p", "/etc/pacman.d/mirrorlist", "/etc/pacman.d/mirrorlist.bak-backup-helper"])
         cmd = ["sudo", "reflector", "--verbose", "--latest", "10",
                "--protocol", "https", "--sort", "rate", "--save", "/etc/pacman.d/mirrorlist"]
-        if country: cmd += ["--country", country]
+        if country:
+            cmd += ["--country", country]
         self.outputReceived.emit(tr("Running: {cmd}", cmd=' '.join(cmd)), "info")
         if self._exec(cmd, stream=True).returncode == 0:
             return True
@@ -1455,7 +1495,8 @@ class SystemManagerThread(QThread):
             self._exec(["sudo", "snap", "refresh"], stream=True, timeout=1800)
 
     def _update_system(self) -> bool | str:
-        if not self.distro: return False
+        if not self.distro:
+            return False
         if not self.distro.pkg_mgmt_supported():
             self._exec(self.distro.get_update_system_cmd(), stream=True, timeout=None)
             self.outputReceived.emit(
@@ -1496,7 +1537,8 @@ class SystemManagerThread(QThread):
         return sys_ok
 
     def _set_shell(self) -> bool | str:
-        if not self.distro: return False
+        if not self.distro:
+            return False
         if self.distro.family() == "nixos":
             self.outputReceived.emit(
                 tr("NixOS manages user shells declaratively — please set 'users.users.{user}.shell' in your "
@@ -1544,10 +1586,10 @@ class SystemManagerThread(QThread):
 
         try:
             shells_path = Path("/etc/shells")
-            if shells_path.exists():
-                if shell not in [s.strip() for s in shells_path.read_text(encoding="utf-8").splitlines()]:
-                    self.outputReceived.emit(tr("Adding '{shell}' to /etc/shells…", shell=shell), "info")
-                    self._exec(["sudo", "sh", "-c", f"echo {shlex.quote(shell)} >> /etc/shells"])
+            if shells_path.exists() and shell not in [
+                    s.strip() for s in shells_path.read_text(encoding="utf-8", errors="replace").splitlines()]:
+                self.outputReceived.emit(tr("Adding '{shell}' to /etc/shells…", shell=shell), "info")
+                self._exec(["sudo", "sh", "-c", f"echo {shlex.quote(shell)} >> /etc/shells"])
         except OSError as exc:
             self.outputReceived.emit(tr("Could not verify /etc/shells: {exc}", exc=exc), "warning")
 
@@ -1973,10 +2015,8 @@ class SystemManagerThread(QThread):
                 block_stack.append("menuentry")
                 continue
 
-            if stripped == "}":
-                if block_stack:
-                    if block_stack.pop() == "submenu" and sub_stack:
-                        sub_stack.pop()
+            if stripped == "}" and block_stack and block_stack.pop() == "submenu" and sub_stack:
+                sub_stack.pop()
 
         return None
 
@@ -2043,14 +2083,14 @@ class SystemManagerThread(QThread):
             stripped = line.strip()
             lower = stripped.lower()
 
-            if lower.startswith("linux ") or lower.startswith("linux\t"):
+            if lower.startswith(("linux ", "linux\t")):
                 new_line = re.sub(
                     r"(vmlinuz-)" + re.escape(running_kern_pkg) + r"(?![\w-])",
                     r"\g<1>" + kernel_pkg, line)
                 out_lines.append(new_line)
                 continue
 
-            if lower.startswith("initrd ") or lower.startswith("initrd\t"):
+            if lower.startswith(("initrd ", "initrd\t")):
                 new_line = re.sub(
                     r"(initramfs-)" + re.escape(running_kern_pkg) + r"((?:-fallback)?\.img\b)",
                     r"\g<1>" + kernel_pkg + r"\g<2>", line)
@@ -2269,7 +2309,8 @@ class SystemManagerThread(QThread):
                 if str(d) not in _preexisting:
                     shutil.rmtree(d, ignore_errors=True)
 
-        if self.distro.package_is_installed(f"{helper}-debug"): to_remove.append(f"{helper}-debug")
+        if self.distro.package_is_installed(f"{helper}-debug"):
+            to_remove.append(f"{helper}-debug")
         if to_remove and self._exec(["sudo", "pacman", "-R", "--noconfirm", *to_remove], stream=True).returncode != 0:
             logger.warning("_install_aur_helper: cleanup of %s failed", to_remove)
 
@@ -2294,12 +2335,14 @@ class SystemManagerThread(QThread):
         ok = (self._exec(["sudo", "pacman", "-U", "--noconfirm", str(pkgs[0])], stream=True).returncode == 0)
         shutil.rmtree(target_dir, ignore_errors=True)
         self._invalidate_pkg_cache()
-        if ok and self._pkg_cache: self._pkg_cache.mark_installed(helper)
+        if ok and self._pkg_cache:
+            self._pkg_cache.mark_installed(helper)
         self._emit_result(ok, tr("{helper} successfully installed", helper=helper), tr("{helper} installation failed", helper=helper))
         return ok
 
     def _install_specific(self) -> str | bool:
-        if not self.distro: return False
+        if not self.distro:
+            return False
         if not (session := self.distro.detect_session()):
             self.outputReceived.emit(tr("Cannot determine desktop session — skipping specific packages"), "warning")
             return _Status.SUCCESS
@@ -2328,7 +2371,8 @@ class SystemManagerThread(QThread):
         return _Status.SUCCESS if not failed else _Status.WARNING
 
     def _install_flatpak(self) -> bool:
-        if not self.distro: return False
+        if not self.distro:
+            return False
         results = [self._install_pkg(p, tr("Flatpak")) for p in self.distro.get_flatpak_packages()]
         if not all(results):
             return False
@@ -2383,7 +2427,7 @@ class SystemManagerThread(QThread):
             return self._exec(["pacman", "-Si", name], stream=False, timeout=60).returncode == 0
         return False
 
-    _INIT_SCRIPT_EXTRA: dict[str, tuple[str, ...]] = {
+    _INIT_SCRIPT_EXTRA: ClassVar[dict[str, tuple[str, ...]]] = {
         "openssh": ("openssh-server-common-openrc",),
     }
 
@@ -2598,7 +2642,8 @@ class SystemManagerThread(QThread):
         return ok
 
     def _remove_orphans(self) -> bool:
-        if not self.distro: return False
+        if not self.distro:
+            return False
         ok = True
         direct_cmd = self.distro.get_direct_orphan_removal_cmd()
         cmd = self.distro.get_find_orphans_cmd()
@@ -2637,7 +2682,8 @@ class SystemManagerThread(QThread):
         return ok
 
     def _clean_cache(self) -> bool | str:
-        if not self.distro: return False
+        if not self.distro:
+            return False
         pm = self.distro.pkg_manager_name()
         if not self.distro.pkg_mgmt_supported():
             self._exec(self.distro.get_clean_cache_cmd(), stream=True)
@@ -2662,8 +2708,12 @@ class SystemManagerThread(QThread):
         return ok
 
     def _clean_journal_logs(self) -> bool | str:
-        if not _which("journalctl") or not LinuxDistroHelper.systemd_running():
+        if not _which("journalctl"):
             self.outputReceived.emit(tr("journalctl not found on this system — skipping"), "info")
+            return True
+        if not LinuxDistroHelper.systemd_running():
+            self.outputReceived.emit(
+                tr("{service} is not available on this system — skipping", service="systemd-journald"), "info")
             return True
 
         self.outputReceived.emit(tr("Cleaning systemd journal logs to max 100M…"), "info")

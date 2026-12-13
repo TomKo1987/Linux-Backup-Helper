@@ -4,9 +4,9 @@ import os
 import re
 import shlex
 import socket
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Callable
 
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
@@ -510,9 +510,7 @@ def _parse_rich_rule(text: str, resolver: ServiceResolver) -> list[dict] | None:
                 dst = val
             elif elem == "port" and key == "port":
                 port = val.replace("-", ":")
-            elif elem == "port" and key == "protocol":
-                proto = val.lower()
-            elif elem == "protocol" and key == "value":
+            elif (elem == "port" and key == "protocol") or (elem == "protocol" and key == "value"):
                 proto = val.lower()
             elif elem == "service" and key == "name":
                 service = val

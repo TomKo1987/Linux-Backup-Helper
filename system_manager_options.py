@@ -239,7 +239,9 @@ class SystemManagerOptions(_AurHelperCacheMixin, _OpsEditorMixin, _DotfilesEdito
         lay.setStretch(0, 1)
 
         def _set_p_ctx(widget, p_data, d):
-            widget.contextMenuEvent = lambda _e: self._edit_pkg_entry((widget, p_data), pkg_type, d)
+            widget.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+            widget.customContextMenuRequested.connect(
+                lambda _pos: self._edit_pkg_entry((widget, p_data), pkg_type, d))
 
         for cb, p in zip(checkboxes, packages, strict=True):
             _set_p_ctx(cb, p, dlg)
@@ -247,7 +249,7 @@ class SystemManagerOptions(_AurHelperCacheMixin, _OpsEditorMixin, _DotfilesEdito
 
     def _edit_pkg_entry(self, cb_pkg: tuple, pkg_type: str, parent_dlg) -> None:
         _, p = cb_pkg
-        if p is None:
+        if not isinstance(p, dict):
             return
         is_specific = _is_specific(pkg_type)
         current_name = p.get("package" if is_specific else "name", "")
@@ -276,7 +278,7 @@ class SystemManagerOptions(_AurHelperCacheMixin, _OpsEditorMixin, _DotfilesEdito
             result = _pkg_form_dialog(self, tr("Add Specific Package"), prefill_sess=SESSIONS[0] if SESSIONS else "")
             if result is None:
                 QTimer.singleShot(0, lambda: self._edit_pkgs(pkg_type))
-                return None
+                return
             name, sess = result
             S.specific_packages = S.specific_packages or []
             if any(isinstance(p, dict) and p.get("package") == name and p.get("session") == sess
@@ -300,7 +302,7 @@ class SystemManagerOptions(_AurHelperCacheMixin, _OpsEditorMixin, _DotfilesEdito
                            "Gentoo category/package atoms (e.g. 'net-misc/openssh') are also allowed.", n=name)
                     )
                     QTimer.singleShot(0, lambda: self._edit_pkgs(pkg_type))
-                    return None
+                    return
                 current = getattr(S, pkg_type, []) or []
                 existing = {p.get("name") if isinstance(p, dict) else str(p) for p in current}
                 if name in existing:
@@ -310,7 +312,7 @@ class SystemManagerOptions(_AurHelperCacheMixin, _OpsEditorMixin, _DotfilesEdito
                     _commit_pkgs(pkg_type, current)
                     QMessageBox.information(self, tr("Added"), tr("Added {l}:\n\n  • {n}", l=label, n=name))
         QTimer.singleShot(0, lambda: self._edit_pkgs(pkg_type))
-        return None
+        return
 
     def _batch_add(self, pkg_type: str) -> None:
         is_specific = _is_specific(pkg_type)
@@ -392,8 +394,10 @@ class SystemManagerOptions(_AurHelperCacheMixin, _OpsEditorMixin, _DotfilesEdito
 
             elif dupes or invalid:
                 msg_fail = []
-                if dupes: msg_fail.append(tr("Skipped duplicates:\n") + "\n".join(f"  • {d}" for d in dupes))
-                if invalid: msg_fail.append(tr("Invalid names:\n") + "\n".join(f"  • {i}" for i in invalid))
+                if dupes:
+                    msg_fail.append(tr("Skipped duplicates:\n") + "\n".join(f"  • {d}" for d in dupes))
+                if invalid:
+                    msg_fail.append(tr("Invalid names:\n") + "\n".join(f"  • {i}" for i in invalid))
                 QMessageBox.warning(dlg, tr("Not Added"), "\n\n".join(msg_fail))
 
             dlg.accept()

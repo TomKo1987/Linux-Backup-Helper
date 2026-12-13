@@ -1,7 +1,6 @@
 import hashlib
 import os
 import re
-import shutil
 import stat
 import subprocess
 from functools import lru_cache as _lru_cache
@@ -14,7 +13,7 @@ from PyQt6.QtWidgets import (
 
 from dotfiles_manager import first_path
 from drive_utils import check_drives_to_mount, mount_required_drives
-from linux_distro_helper import LinuxDistroHelper, USER_SHELLS, ARCH_KERNEL_VARIANTS
+from linux_distro_helper import LinuxDistroHelper, USER_SHELLS, ARCH_KERNEL_VARIANTS, _which
 from state import S, logger, active_pkg_names, active_dotfiles, frozen_safe_env, sort_pkg_list
 from themes import current_theme, font_sz
 from translations import tr
@@ -177,6 +176,8 @@ def _get_sm_managed_packages(helper: LinuxDistroHelper) -> frozenset:
     for get_fn in (helper.get_ssh_packages, helper.get_samba_packages,
                    helper.get_bluetooth_packages, helper.get_cron_packages,
                    helper.get_at_packages, helper.get_firewall_packages,
+                   lambda: helper.get_firewall_packages_for("ufw"),
+                   lambda: helper.get_firewall_packages_for("firewalld"),
                    helper.get_printer_packages, helper.get_flatpak_packages,
                    helper.get_snap_packages, helper.get_ntp_packages):
         try:
@@ -276,6 +277,8 @@ def _resolve_all_ops(helper: LinuxDistroHelper) -> dict[str, str]:
     for op, fn in _OP_SERVICE_DYNAMIC_FNS.items():
         try:
             res = getattr(helper, fn)()
+            if op == "enable_firewall":
+                res = S.firewall_config.get("backend") or res
             if res:
                 dynamic[op] = res
         except Exception as exc:
@@ -300,7 +303,7 @@ def _service_is_active(name: str) -> bool:
     if not os.path.isdir("/run/systemd/system"):
         base = name.split(".", 1)[0]
         for cmd in (["rc-service", base, "status"], ["sv", "status", base], ["dinitctl", "is-started", base]):
-            if shutil.which(cmd[0]) is None:
+            if _which(cmd[0]) is None:
                 continue
             try:
                 r = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False,

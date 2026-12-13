@@ -120,6 +120,7 @@ _NEW: dict[str, dict[str, str]] = {
     },
 }
 
+
 def register_firewall_translations() -> None:
     for lang, entries in _NEW.items():
         LANGUAGES.setdefault(lang, {}).update(entries)

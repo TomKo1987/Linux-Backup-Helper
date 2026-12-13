@@ -6,8 +6,13 @@ from ui_utils import _StandardKeysMixin
 
 __all__ = ["SudoPasswordDialog", "SecureString"]
 
-def _note_normal() -> str: return tr("Note: Only one authentication attempt will be made.")
-def _note_warning() -> str: return tr("⚠  Third attempt!<br>Your password may be temporarily blocked if entered incorrectly again.")
+
+def _note_normal() -> str:
+    return tr("Note: Only one authentication attempt will be made.")
+
+
+def _note_warning() -> str:
+    return tr("⚠  Third attempt!<br>Your password may be temporarily blocked if entered incorrectly again.")
 
 
 class SudoPasswordDialog(_StandardKeysMixin, QDialog):
@@ -88,11 +93,14 @@ class SudoPasswordDialog(_StandardKeysMixin, QDialog):
 class SecureString:
     __slots__ = ("_buf",)
 
-    def __init__(self, value: str | None = None) -> None: self._buf = bytearray(value.encode("utf-8")) if value else bytearray()
+    def __init__(self, value: str | None = None) -> None:
+        self._buf = bytearray(value.encode("utf-8")) if value else bytearray()
 
-    def get(self) -> str: return self._buf.decode("utf-8") if self._buf else ""
+    def get(self) -> str:
+        return self._buf.decode("utf-8") if self._buf else ""
 
-    def get_bytes(self) -> bytearray: return bytearray(self._buf)
+    def get_bytes(self) -> bytearray:
+        return bytearray(self._buf)
 
     def clear(self) -> None:
         if self._buf:
@@ -106,8 +114,11 @@ class SecureString:
         except AttributeError:
             pass
 
-    def __bool__(self) -> bool: return len(self._buf) > 0
+    def __bool__(self) -> bool:
+        return len(self._buf) > 0
 
-    def __len__(self) -> int: return len(self._buf)
+    def __len__(self) -> int:
+        return len(self._buf)
 
-    def __repr__(self) -> str: return "SecureString(<secured>)"
+    def __repr__(self) -> str:
+        return "SecureString(<secured>)"

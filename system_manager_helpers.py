@@ -431,7 +431,7 @@ def _quoted_helper_list(names: list[str]) -> str:
 def _read_import_file(_parent, path: str) -> list[str] | None:
     try:
         return Path(path).read_text(encoding="utf-8").splitlines()
-    except Exception as e:
+    except (OSError, UnicodeError) as e:
         QMessageBox.critical(_parent, tr("Error"), tr("Read failed: {e}", e=e))
         return None
 
@@ -528,13 +528,13 @@ class PackageVerifierThread(QThread):
         valid = []
         invalid = []
 
-        names = []
+        names: list[str] = []
         is_specific = (self.pkg_type == "specific_packages")
         for p in self.packages:
             name = p.get("package" if is_specific else "name", "") if isinstance(p, dict) else str(p)
             if name:
                 names.append(name)
-        names = list(set(names))
+        names = sorted(set(names))
         total = len(names)
         processed = 0
 
@@ -547,7 +547,8 @@ class PackageVerifierThread(QThread):
             ssl_ctx = SystemManagerThread.ssl_context()
             batch_size = 100
             for i in range(0, total, batch_size):
-                if self._is_cancelled: break
+                if self._is_cancelled:
+                    break
                 batch = names[i:i + batch_size]
                 args = "&".join(f"arg[]={urllib.parse.quote(p)}" for p in batch)
                 url = f"https://aur.archlinux.org/rpc/v5/info?{args}"
@@ -570,7 +571,8 @@ class PackageVerifierThread(QThread):
                 self.progress.emit(processed, total)
         else:
             def check_pkg(_pkg):
-                if self._is_cancelled: return _pkg, True
+                if self._is_cancelled:
+                    return _pkg, True
                 if not is_valid_pkg_name(_pkg):
                     return _pkg, False
                 cmd = None
@@ -600,7 +602,8 @@ class PackageVerifierThread(QThread):
                 elif fam == "slackware":
                     cmd = None
 
-                if cmd is None: return _pkg, True
+                if cmd is None:
+                    return _pkg, True
 
                 try:
                     res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5,
@@ -614,7 +617,8 @@ class PackageVerifierThread(QThread):
             with concurrent.futures.ThreadPoolExecutor(max_workers=8) as pool:
                 futures = [pool.submit(check_pkg, p) for p in names]
                 for fut in concurrent.futures.as_completed(futures):
-                    if self._is_cancelled: break
+                    if self._is_cancelled:
+                        break
                     try:
                         pkg, is_valid = fut.result()
                         if is_valid:

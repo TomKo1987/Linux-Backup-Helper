@@ -485,7 +485,7 @@ class _SmbScanner:
             cache[ck] = result
         return result
 
-    def _cached_index(self, host: str, share: str, rpath: str) -> "tuple[dict | None, str]":
+    def _cached_index(self, host: str, share: str, rpath: str) -> "tuple[dict[str, tuple[int, int]] | None, str]":
         return self._cached(self._ls_cache, host, share, rpath, _SmbClient.ls_index_ex, (None, ""))
 
     def _cached_stat(self, host: str, share: str, rpath: str) -> "tuple[str, int, int]":

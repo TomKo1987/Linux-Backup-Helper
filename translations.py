@@ -5040,9 +5040,9 @@ def unregister_language_listener(fn) -> None:
 
 
 def notify_language_listeners() -> None:
-    from PyQt6.QtWidgets import QApplication
-    app = QApplication.instance()
-    if app is not None:
+    from PyQt6.QtCore import QCoreApplication
+    app = QCoreApplication.instance()
+    if app:
         install_qt_base_translator(app)
     with _language_listeners_lock:
         listeners = list(_language_listeners)

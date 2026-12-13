@@ -2,7 +2,6 @@ import html as _html
 import threading
 from collections import defaultdict
 from pathlib import Path
-from typing import Any
 
 from linux_distro_helper import LinuxDistroHelper
 from state import S, apply_replacements, logger, register_invalidate_hook, active_pkg_names, active_dotfiles
@@ -22,14 +21,17 @@ def _reset_cache() -> None:
     with _cache_lock:
         _cache = None
 
+
 register_invalidate_hook(_reset_cache)
 
 
 def backup_tooltips() -> dict | None:
     return generate_tooltip()[0]
 
+
 def restore_tooltips() -> dict | None:
     return generate_tooltip()[1]
+
 
 def sm_tooltips() -> dict | None:
     return generate_tooltip()[2]
@@ -63,9 +65,11 @@ def _dotfiles_tooltip_html(sys_files: list, t: dict, font_sz_fn) -> str:
     cells = []
     for sf in sys_files:
         src = sf.get("source", "")
-        if isinstance(src, list): src = src[0] if src else ""
+        if isinstance(src, list):
+            src = src[0] if src else ""
         dst = sf.get("destination", "")
-        if isinstance(dst, list): dst = dst[0] if dst else ""
+        if isinstance(dst, list):
+            dst = dst[0] if dst else ""
 
         cells.append(
             f"<td style='padding:4px 6px;border:1px solid {t['header_sep']};white-space:nowrap;vertical-align:top;'>"
@@ -118,14 +122,15 @@ def _specific_pkgs_tooltip_html(sp_active: list, session: str | None, t: dict, f
               f"color:{t['accent2']};border-bottom:1px solid {t['header_sep']};'>{tr('Specific Packages')} "
               f"{tr('for {session}', session=_html.escape(session or tr('current session')))} ({len(sp_active)})</td></tr>")
     if not session:
+        no_session = _html.escape(tr("The desktop session could not be detected — specific packages will be skipped."))
         rows.insert(0, f"<tr><td colspan='{cols}' style='padding:4px 5px;font-size:{font_sz_fn(-2)}px;"
                        f"color:{t['warning']};border-bottom:1px solid {t['header_sep']};'>"
-                       f"{_html.escape(tr("The desktop session could not be detected — specific packages will be skipped."))}</td></tr>")
+                       f"{no_session}</td></tr>")
     return (f"<table style='font-family:monospace;font-size:{font_sz_fn(-2)}px; white-space:nowrap'>"
             f"{header}{''.join(rows)}</table>")
 
 
-def generate_tooltip() -> tuple[dict, dict, dict | None] | tuple[dict[Any, str], dict[Any, str], dict]:
+def generate_tooltip() -> tuple[dict, dict, dict | None]:
     global _cache, _cached_session, _session_detected
 
     with _cache_lock:

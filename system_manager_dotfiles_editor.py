@@ -1,8 +1,8 @@
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from PyQt6.QtCore import Qt, QTimer
-from PyQt6.QtGui import QFont, QFontMetrics
+from PyQt6.QtCore import Qt, QTimer, pyqtSignal
+from PyQt6.QtGui import QFont, QFontMetrics, QMouseEvent
 from PyQt6.QtWidgets import (
     QApplication, QLabel, QLineEdit, QMessageBox, QPushButton, QFileDialog, QFrame,
     QHBoxLayout, QVBoxLayout, QWidget
@@ -25,10 +25,20 @@ else:
     _DotfilesMixinBase = object
 
 
+class _ClickLabel(QLabel):
+    clicked = pyqtSignal(arguments=[])
+
+    def mousePressEvent(self, ev: QMouseEvent | None) -> None:
+        self.clicked.emit()
+
+
 class _DotfilesEditorMixin(_DotfilesMixinBase):
     if TYPE_CHECKING:
-        def _export_dotfiles(self) -> None: ...
-        def _reopen_dotfiles(self) -> None: ...
+        def _export_dotfiles(self) -> None:
+            ...
+
+        def _reopen_dotfiles(self) -> None:
+            ...
 
     def _edit_dotfiles(self) -> None:
         files = sorted(
@@ -61,7 +71,7 @@ class _DotfilesEditorMixin(_DotfilesMixinBase):
             header_row = QHBoxLayout()
             header_row.setContentsMargins(0, 0, 0, 0)
             header_row.addWidget(cb, 1)
-            hint = QLabel("+")
+            hint = _ClickLabel("+")
             hint.setStyleSheet(f"font-size:{font_sz(10)}px")
             hint.setAlignment(Qt.AlignmentFlag.AlignCenter)
             header_row.addWidget(hint)
@@ -121,7 +131,7 @@ class _DotfilesEditorMixin(_DotfilesMixinBase):
                 return _toggle
 
             _toggle_fn = _make_toggle()
-            hint.mousePressEvent = lambda e, _fn=_toggle_fn: _fn()
+            hint.clicked.connect(_toggle_fn)
 
         if checkboxes:
             _add_select_all_tri(vlay, [cb for cb, _ in checkboxes])
@@ -267,7 +277,7 @@ class _DotfilesEditorMixin(_DotfilesMixinBase):
             return
 
         S.dotfiles = S.dotfiles or []
-        existing: set[tuple] = {(f["source"], f["destination"]) for f in S.dotfiles if isinstance(f, dict)}
+        existing: set[tuple] = {(f.get("source"), f.get("destination")) for f in S.dotfiles if isinstance(f, dict)}
         added = skipped_dup = skipped_inv = 0
 
         for raw in lines:
@@ -300,7 +310,9 @@ class _DotfilesEditorMixin(_DotfilesMixinBase):
             save_profile()
 
         parts_msg = [tr("Imported: {n}", n=added)]
-        if skipped_dup: parts_msg.append(tr("Skipped (duplicate): {n}", n=skipped_dup))
-        if skipped_inv: parts_msg.append(tr("Skipped (invalid format): {n}", n=skipped_inv))
+        if skipped_dup:
+            parts_msg.append(tr("Skipped (duplicate): {n}", n=skipped_dup))
+        if skipped_inv:
+            parts_msg.append(tr("Skipped (invalid format): {n}", n=skipped_inv))
         QMessageBox.information(self, tr("Import Complete"), "\n".join(parts_msg))
         self._reopen_dotfiles()

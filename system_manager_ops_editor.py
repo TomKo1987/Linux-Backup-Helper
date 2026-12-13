@@ -48,6 +48,7 @@ class _OpsEditorMixin(_OpsMixinBase):
     if TYPE_CHECKING:
         _distro: "LinuxDistroHelper"
         _session: str | None
+
         @property
         def aur_helper_installed(self) -> bool:
             return False
@@ -219,10 +220,12 @@ class _OpsEditorMixin(_OpsMixinBase):
                                 is_installed = (variant in _installed_kernels)
 
                                 suffixes = []
-                                if is_current: suffixes.append(tr("running"))
+                                if is_current:
+                                    suffixes.append(tr("running"))
                                 if _system_default_variant and variant == _system_default_variant:
                                     suffixes.append(tr("default"))
-                                if is_installed and not is_current: suffixes.append(tr("installed"))
+                                if is_installed and not is_current:
+                                    suffixes.append(tr("installed"))
 
                                 if is_current:
                                     tip = tr("Currently running kernel — already installed, will be skipped.")
@@ -358,7 +361,8 @@ class _OpsEditorMixin(_OpsMixinBase):
             _aur_helper_combo.currentIndexChanged.connect(lambda _: _refresh_labels())
 
         def _populate_default_combo():
-            if _default_kernel_combo is None: return
+            if _default_kernel_combo is None:
+                return
             prev = _default_kernel_combo.currentData()
             _default_kernel_combo.blockSignals(True)
             _default_kernel_combo.clear()
@@ -426,7 +430,8 @@ class _OpsEditorMixin(_OpsMixinBase):
 
         def _sync_sa():
             currently_enabled = [c for c, _ in widgets if c.isEnabled() and c.isVisible()]
-            if not currently_enabled: return
+            if not currently_enabled:
+                return
             n = sum(c.isChecked() for c in currently_enabled)
             sa.blockSignals(True)
             sa.setCheckState(Qt.CheckState.Checked if n == len(currently_enabled) else Qt.CheckState.Unchecked if n == 0
@@ -471,9 +476,9 @@ class _OpsEditorMixin(_OpsMixinBase):
                 S.kernels_to_install = [v for v in _KERNEL_VARIANTS if
                                         _kernel_sub_cbs.get(v) and _kernel_sub_cbs[v].isChecked()
                                         and _kernel_sub_cbs[v].isEnabled()]
-            if _default_kernel_combo and _set_default_cb:
+            if _default_kernel_combo is not None and _set_default_cb is not None:
                 S.default_kernel = (_default_kernel_combo.currentData() or "") if _set_default_cb.isChecked() else ""
-            if _user_shell_combo:
+            if _user_shell_combo is not None:
                 S.user_shell = _user_shell_combo.currentText()
             save_profile()
             QMessageBox.information(self, tr("Saved"), tr("Operations saved."))
