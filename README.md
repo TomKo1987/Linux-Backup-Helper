@@ -16,12 +16,12 @@ The idea behind this project is to automatically configure a newly installed Lin
 - Samba/SMB share support with secure credential storage
 - Advanced configuration options and multi-session support
 - Customizable headers and layouts for different backup types
-- **System Capture & Verify** — scan your system and compare it against your profile
+- **Scan & Verify** — scan your system and compare it against your profile
 - **Dry Run** — preview backup or restore operations (new/updated/skipped files) before anything is actually copied
-- **Integrity Checker** — verify backup integrity via hashing
+- **Integrity Checker** — quickly check that local backup destinations are complete and up to date
 - **Disk Analyzer** — scan disk usage and identify space usage
 - **Dotfiles Manager** — deploy and back up dotfiles with diff view before overwriting
-- **Scheduler** — automate backups via systemd timers, with configurable interval and AC-power-only option
+- **Scheduler** — automate backups via systemd user timers, with configurable interval and AC-power-only option
 - **Pre/Post Hooks** — run custom scripts before and after backup steps
 - **Profile Compare** — compare two backup profiles against each other
 - **Backup History** — browse past backup runs, with CSV/JSON export
@@ -38,18 +38,23 @@ The idea behind this project is to automatically configure a newly installed Lin
 
 ## How Files are Copied and When They are Skipped
 
-**Copied files:**
-- Files are copied if the source file is newer than the destination, or if the destination does not exist.
-- For directories, all contained files are evaluated individually.
-- File attributes (modification time, permissions) are preserved.
-- Network (SMB) paths are supported; files can be copied to and from SMB shares.
+**Local copies:**
+- A file is copied if the destination is missing, its size differs, or its modification time differs from the source by more than the timestamp precision of the file systems involved (in either direction, not only when the source is newer).
+- A file is skipped if the size matches and the modification time is within that tolerance. If only permissions (or, when running as root, the owner) differ, the content is not copied again; the metadata is updated in place and the file is counted as copied.
+- Symlinks are preserved as symlinks, hardlinks between files copied in the same run are recreated, and extended attributes and ACLs are copied along.
 
-**Skipped files** — a file is skipped and NOT copied if:
-- The destination file already exists **and** has the same size **and** is at least as new as the source (i.e., already up to date).
-- The file matches certain protection/lock patterns (e.g. `Singleton`, `lockfile`, `cookies.sqlite-wal`, …).
-- The source file does not exist or cannot be accessed.
+**SMB shares:**
+- A file is copied if it is missing on the target or its size differs. If the sizes match and the remote timestamp can be read, the modification time decides as well, with a tolerance of 2 seconds.
+- Uploads skip a file if the remote copy is not more than 2 seconds older than the source. Downloads skip a file only if the size matches and the timestamps are within 2 seconds.
 
-Skipped files are shown in the **Skipped** tab with the reason *"Up to date"*.
+**SSH (rsync):**
+- rsync's own quick-check (size and modification time) decides what is copied.
+
+**Always skipped:**
+- Lock and cache files such as `Singleton*`, `lockfile`, `*.sqlite-wal`, `Thumbs.db` or `.DS_Store` (matched case-insensitively, at any depth).
+- Source paths that do not exist (shown with the reason *"Path does not exist — skipping"*).
+
+Skipped files are shown in the **Skipped** tab, files that are already current with the reason *"Up to date"*.
 
 **Errors:**  
 If an error occurs during copying (permission denied, network issues, etc.) the file is not copied and the error is shown in the **Errors** tab.
@@ -60,11 +65,11 @@ The tooltip colour-codes the results: green = copied, yellow = skipped, red = er
 
 ---
 
-## System Capture & Verify
+## Scan & Verify
 
-The **System Capture & Verify** dialog (accessible from the main menu via **🔍 Capture & Verify**) consists of two tabs.
+The **Scan & Verify** dialog (accessible from the main menu via **🔍 Scan & Verify**) consists of three tabs: **System Scan**, **Verify Profile** and **Package Diff**.
 
-### 🔍 System Capture
+### 🔍 System Scan
 
 Scans your currently installed system and compares the result against your active profile.
 
@@ -83,6 +88,14 @@ Scans your currently installed system and compares the result against your activ
 - Active system services (SSH, Samba, Bluetooth, Firewall, CUPS, Cron, Snapd, atd) are listed with their current status.
 - Services already configured in System Manager Operations are shown greyed out.
 - Tick any service you want System Manager to manage, then click **⬆ Add Selected Services to Profile**.
+
+### 📦 Package Diff
+
+Compares the packages installed on the system with the packages tracked in your profile.
+
+- **Installed, not in profile** lists packages that are installed but not tracked. Select them (or use **Select All New**) and click **⬆ Add Selected to Profile**.
+- **In profile, not installed** lists tracked packages that are missing on the system.
+- Click **🔄 Check Now** to run the comparison.
 
 ### ✅ Verify Profile
 
@@ -114,7 +127,7 @@ Required drives that are not yet mounted are automatically detected and the user
 | Type | Description |
 |---|---|
 | **Basic Packages** | Installed with the default package manager of your distribution |
-| **AUR Packages** | Installed from the Arch User Repository via **yay** (yay is installed automatically if missing) |
+| **AUR Packages** | Installed from the Arch User Repository via **yay** or **paru** (selectable in the profile; the helper is installed by the *Install AUR helper* operation) |
 | **Specific Packages** | Installed with the default package manager, but only when the corresponding session is detected (supports full desktop environments and window managers such as Hyprland) |
 
 ---
@@ -132,7 +145,14 @@ The **🔎 Dry Run** dialog previews a backup or restore operation without copyi
 
 ## Integrity Checker
 
-The **Integrity Checker** verifies that files in your backup destination match their source using hashing, helping catch silent corruption or incomplete copies that size/mtime comparisons alone might miss.
+The **Integrity Checker** gives a quick health check of your backup entries. For each entry it compares source and destination (both must be local; SMB and SSH paths are reported as not checked) and flags:
+
+- a missing source or destination,
+- a destination that is much smaller than the source or contains noticeably fewer files,
+- top-level items that exist in the source but not in the destination,
+- a backup that looks stale (destination not updated for more than a week while the source changed later).
+
+It compares file counts, total size, newest modification time and top-level names; it does not hash file contents.
 
 ---
 
@@ -155,8 +175,9 @@ The **Dotfiles Manager** deploys tracked dotfiles from your backup into place (o
 
 The **Scheduler** automates backups using **systemd timers** — no cron setup required.
 
-- Choose a backup interval and, optionally, restrict runs to when the system is on AC power (useful for laptops).
-- The timer can be installed, removed, or checked for its next scheduled run time directly from the dialog.
+- Choose hourly, daily, every 2 days, weekly, monthly or a custom time, and optionally restrict runs to when the system is on AC power (useful for laptops).
+- The timer is installed as a systemd user timer. It can be installed, removed, or checked for its next scheduled run time directly from the dialog.
+- Requires systemd.
 
 ---
 
@@ -165,7 +186,7 @@ The **Scheduler** automates backups using **systemd timers** — no cron setup r
 Custom shell commands can be configured to run **before** and/or **after** a backup:
 
 - Hooks run sequentially in the order listed and can be reordered.
-- If a "before" hook fails, the backup is aborted by default (configurable).
+- If a "before" hook fails, the backup of that entry is aborted by default (configurable). "After" hooks also run after a failed "before" hook, and their failures are only logged.
 
 ---
 
@@ -202,7 +223,8 @@ ssh://user@host/rest-of-path
 ### Requirements for SSH support
 
 - `rsync` must be installed locally. The `install.sh` script will ask you whether to install it.
-- An SSH client and a working key-based or agent-based login to the remote host are recommended, since headless/scheduled backups cannot answer an interactive password prompt.
+- Connections run non-interactively, so key-based or agent-based login must already be set up.
+- An SSH client must be installed (rsync uses it as transport).
 - New SSH host keys are trusted automatically on first connection (`StrictHostKeyChecking=accept-new`); if a host's key later changes, the connection is refused rather than silently accepted, protecting against man-in-the-middle attacks after the first successful connection.
 
 ---
@@ -256,17 +278,18 @@ To **mount** an SMB share as a drive (rather than copying via `smbclient` direct
 ### Credentials & Security
 
 - Credentials are **never stored in plain text**.
-- They are stored securely via **KWallet** (KDE) or your **system keyring**.
+- They are stored securely via **KWallet** (KDE, using `kwallet-query`) or your **system keyring** (using `secret-tool` from libsecret, which also needs a running keyring service such as gnome-keyring).
 - If KWallet is available and already contains an entry starting with `smb-`, that entry is used automatically.
 - Otherwise, credentials can be managed directly in the application under **Samba Credentials**.
-- The SMB password is written to a temporary credential file in `/dev/shm` (permissions 0600) and passed to smbclient via the `-A` flag.  
-  The file is securely overwritten with zeros and deleted immediately after use.
+- If no secure store is available, the password is not saved; it is never written to an unencrypted file.
+- The SMB password is written to a temporary credential file (permissions 0600) in a RAM-backed directory (`$XDG_RUNTIME_DIR`, `/run/user/<uid>` or `/dev/shm`, whichever is available first) and passed to smbclient via the `-A` flag.  
+  The file is overwritten with zeros and deleted immediately after use. If no RAM-backed directory is available, the connection is aborted.
 
 ### Connection order
 
-1. Login with stored credentials is attempted first.
-2. If that fails or no credentials are stored, a **guest/anonymous** connection is tried.
-3. If that also fails, all SMB tasks are marked as errors with a corresponding note.
+1. If a user name and password are stored, they are used. If the login fails, the share is reported as an authentication error; there is no fallback to guest.
+2. If no credentials (or a user name without a password) are stored, a **guest/anonymous** connection is tried.
+3. If the connection fails, all SMB tasks for that share are marked as errors with a corresponding note.
 
 ---
 
@@ -281,17 +304,19 @@ chmod +x install.sh
 ./install.sh
 ```
 
-The script installs `inxi` and all Python dependencies automatically. It will also ask whether you want to install `rsync` (for SSH/remote backup support), `smbclient` and `cifs-utils` (for SMB/Samba share support, see [Requirements for SMB support](#requirements-for-smb-support)), and a firewall backend (`ufw`/`firewalld`, for the Firewall Settings feature).
+The script installs `inxi` and PyQt6 automatically. It will also ask whether you want to install `rsync` (for SSH/remote backup support), `smbclient` and `cifs-utils` (for SMB/Samba share support, see [Requirements for SMB support](#requirements-for-smb-support)), `secret-tool` (to store Samba credentials in the system keyring) and a firewall backend (`ufw`/`firewalld`, for the Firewall Settings feature).
 
-### Install as a package (pip)
+### Install as a package (pipx)
 
-This method installs the app as a proper Python package and registers the `backup-helper` command system-wide.
+This method installs the app as a Python package and registers the `backup-helper` command.
 
 ```bash
 git clone https://github.com/TomKo1987/Linux-Backup-Helper.git
 cd Linux-Backup-Helper
-pip install --user .
+pipx install .
 ```
+
+On distributions that mark the system Python as externally managed (PEP 668), `pip install --user .` is refused, which is why `pipx` is recommended.
 
 After installation, the app can be launched from anywhere:
 
@@ -302,10 +327,10 @@ backup-helper
 To uninstall:
 
 ```bash
-pip uninstall linux-backup-helper
+pipx uninstall linux-backup-helper
 ```
 
-> **Note:** `inxi` and, optionally, `rsync`, `smbclient`, `cifs-utils`, and a firewall backend still need to be installed separately via your system package manager (see Quick install above or the Requirements section).
+> **Note:** `inxi` and, optionally, `rsync`, `smbclient`, `cifs-utils`, `secret-tool` and a firewall backend still need to be installed separately via your system package manager (see Quick install above or the Requirements section).
 
 ### Manual install
 
@@ -334,12 +359,16 @@ pyinstaller --onefile main.py
 
 - **OS:** Linux (tested on Arch Linux; should work on most distributions)
 - **Python:** 3.10+
-- **Python packages:** PyQt6, keyring, secretstorage
+- **Python packages:** PyQt6
 - **System packages:**
-  - `inxi` (required)
+  - `sudo` or `doas` (required for System Manager operations and system files)
+  - `inxi` (recommended — used by the System Info dialog; installed by `install.sh`)
+  - `systemd` (optional — only needed for the Scheduler)
   - `rsync` (optional — only needed for SSH/remote backups, see [SSH / Remote Backup Support](#ssh--remote-backup-support))
   - `smbclient` (optional — only needed for SMB/Samba share support)
   - `cifs-utils` (optional — only needed to mount SMB shares via `mount.cifs`; on Arch this comes automatically with `smbclient`)
+  - `secret-tool` (libsecret) or `kwallet-query` (KWallet) (optional — only needed to store Samba credentials; the system keyring also needs a running keyring service)
+  - `notify-send` (libnotify) (optional — desktop notifications)
   - `ufw` or `firewalld` (optional — only needed for the Firewall Settings feature)
 
 ---

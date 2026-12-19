@@ -11,9 +11,10 @@ license = { file = "LICENSE.txt" }
 requires-python = ">=3.10"
 dependencies = [
     "PyQt6>=6.4,<7",
-    "keyring>=23.0,<26",
-    "secretstorage>=3.3,<4",
 ]
+
+[project.urls]
+Homepage = "https://github.com/TomKo1987/Linux-Backup-Helper"
 
 [project.scripts]
 backup-helper = "main:main"
@@ -24,6 +25,7 @@ py-modules = [
     "backup_lock",
     "backup_stats",
     "constants",
+    "copy_progress",
     "copy_worker",
     "copy_worker_core",
     "copy_worker_gui",
@@ -35,6 +37,7 @@ py-modules = [
     "dry_run",
     "entry_dialog",
     "firewall_rules",
+    "firewall_translations",
     "header_settings_dialog",
     "history",
     "icons",
@@ -44,6 +47,7 @@ py-modules = [
     "misc_dialogs",
     "mount_dialogs",
     "pre_post_hooks",
+    "privileged",
     "profile_compare",
     "profiles_dialog",
     "samba_credentials",
@@ -64,9 +68,7 @@ py-modules = [
     "themes",
     "tooltips",
     "translations",
+    "translations_backup",
     "ui_utils",
     "windows",
 ]
-
-[tool.setuptools.package-data]
-"*" = ["images/*.png"]

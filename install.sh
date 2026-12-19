@@ -42,10 +42,6 @@ if [ "$PY_MAJOR" -lt 3 ] || { [ "$PY_MAJOR" -eq 3 ] && [ "$PY_MINOR" -lt 10 ]; }
 fi
 echo "Python $PY_VER detected — OK"
 
-# inxi is used for system information display and is always installed.
-# rsync (SSH/remote backup) and smbclient/cifs-utils (SMB share support) are
-# only needed for optional backup targets, so they are offered separately below
-# rather than installed unconditionally.
 echo ""
 echo "Installing core system dependencies (inxi)..."
 case "$DISTRO" in
@@ -61,7 +57,7 @@ if ! command -v rsync &> /dev/null; then
     echo ""
     echo "rsync was not found on your system."
     echo "It is only required if you want to copy files to/from a remote host via SSH."
-    read -r -p "Do you want to install rsync? [y/N] " response
+    read -r -p "Do you want to install rsync? [y/N] " response || response=""
     case "$response" in
         [yY][eE][sS]|[yY])
             case "$DISTRO" in
@@ -86,13 +82,9 @@ if ! command -v smbclient &> /dev/null; then
     echo ""
     echo "smbclient was not found on your system."
     echo "It is only required if you want to copy files to/from SMB/Samba network shares."
-    read -r -p "Do you want to install smbclient? [y/N] " response
+    read -r -p "Do you want to install smbclient? [y/N] " response || response=""
     case "$response" in
         [yY][eE][sS]|[yY])
-            # On Arch, installing the samba package pulls in cifs-utils automatically
-            # (cifs-utils is a hard dependency of smbclient there). On Debian/Fedora/
-            # openSUSE, smbclient does NOT depend on cifs-utils, so it must be
-            # installed explicitly to enable mounting SMB shares via mount.cifs.
             case "$DISTRO" in
                 arch)    sudo pacman -Syu --noconfirm --needed samba ;;
                 debian)  sudo DEBIAN_FRONTEND=noninteractive apt-get update -q && \
@@ -113,7 +105,7 @@ else
         echo ""
         echo "cifs-utils (mount.cifs) was not found on your system."
         echo "It is only required if you want to mount SMB/Samba shares as a drive."
-        read -r -p "Do you want to install cifs-utils? [y/N] " response
+        read -r -p "Do you want to install cifs-utils? [y/N] " response || response=""
         case "$response" in
             [yY][eE][sS]|[yY])
                 case "$DISTRO" in
@@ -135,11 +127,37 @@ else
     fi
 fi
 
+if ! command -v secret-tool &> /dev/null && ! command -v kwallet-query &> /dev/null; then
+    echo ""
+    echo "Neither secret-tool (libsecret) nor kwallet-query (KWallet) was found on your system."
+    echo "One of them is only required if you want to store Samba credentials securely."
+    echo "The system keyring additionally needs a running keyring service such as gnome-keyring."
+    read -r -p "Do you want to install secret-tool (libsecret)? [y/N] " response || response=""
+    case "$response" in
+        [yY][eE][sS]|[yY])
+            case "$DISTRO" in
+                arch)    sudo pacman -Syu --noconfirm --needed libsecret ;;
+                debian)  sudo DEBIAN_FRONTEND=noninteractive apt-get update -q && \
+                         sudo DEBIAN_FRONTEND=noninteractive apt-get install -y libsecret-tools ;;
+                fedora)  sudo dnf install -y libsecret ;;
+                suse)    sudo zypper install -y secret-tool ;;
+                *)       echo "Could not detect your distribution."
+                         echo "Please install secret-tool (libsecret) manually if you want to store Samba credentials in the system keyring." ;;
+            esac
+            ;;
+        *)
+            echo "Skipping secret-tool. Samba credentials can only be stored if KWallet is available."
+            ;;
+    esac
+else
+    echo "A credential storage backend (secret-tool or kwallet-query) is already installed."
+fi
+
 if ! command -v ufw &> /dev/null && ! command -v firewall-cmd &> /dev/null; then
     echo ""
     echo "Neither ufw nor firewalld was found on your system."
     echo "One of them is only required if you want to use the Firewall Settings feature."
-    read -r -p "Do you want to install a firewall backend now? [y/N] " response
+    read -r -p "Do you want to install a firewall backend now? [y/N] " response || response=""
     case "$response" in
         [yY][eE][sS]|[yY])
             case "$DISTRO" in
@@ -166,32 +184,20 @@ echo "Installing Python dependencies..."
 case "$DISTRO" in
     arch)
         echo "Arch detected — installing via pacman..."
-        sudo pacman -Syu --noconfirm --needed \
-            python-pyqt6 \
-            python-keyring \
-            python-secretstorage
+        sudo pacman -Syu --noconfirm --needed python-pyqt6
         ;;
     debian)
         echo "Debian/Ubuntu detected — installing via apt..."
         sudo DEBIAN_FRONTEND=noninteractive apt-get update -q
-        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y \
-            python3-pyqt6 \
-            python3-keyring \
-            python3-secretstorage
+        sudo DEBIAN_FRONTEND=noninteractive apt-get install -y python3-pyqt6
         ;;
     fedora)
         echo "Fedora detected — installing via dnf..."
-        sudo dnf install -y \
-            python3-pyqt6 \
-            python3-keyring \
-            python3-secretstorage
+        sudo dnf install -y python3-pyqt6
         ;;
     suse)
         echo "openSUSE detected — installing via zypper..."
-        sudo zypper install -y \
-            python3-PyQt6 \
-            python3-keyring \
-            python3-SecretStorage
+        sudo zypper install -y "python${PY_MAJOR}${PY_MINOR}-PyQt6"
         ;;
     *)
         echo "Unknown distro — attempting pip install..."
@@ -203,8 +209,8 @@ case "$DISTRO" in
             || python3 -m pip install --user -r "$SCRIPT_DIR/requirements.txt"
         else
             echo "Error: No pip3 or Python 3 found."
-            echo "Please install the following packages manually:"
-            echo "  PyQt6, keyring, secretstorage"
+            echo "Please install the following package manually:"
+            echo "  PyQt6"
             exit 1
         fi
         ;;
