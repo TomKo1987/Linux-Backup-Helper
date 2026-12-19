@@ -249,7 +249,7 @@ def copy_logic_tooltip() -> str:
             "<b>Samba Credentials &amp; Keyring</b><br><br>"
             "- Passwords are <b>never stored in plain text</b>. The system uses a priority chain:<br>"
             "  1. <b>KDE KWallet:</b> Uses the first entry whose name starts with <code>'smb-'</code> in the wallet <code>'kdewallet'</code> (via <code>kwallet-query</code>).<br>"
-            "  2. <b>System Keyring:</b> Fallback via Secret Service / <code>libsecret</code> (service: <code>'backup-helper-samba'</code>).<br>"
+            "  2. <b>System Keyring:</b> Fallback via <code>secret-tool</code> / <code>libsecret</code> (service: <code>'backup-helper-samba'</code>).<br>"
             "  3. <b>Guest:</b> If no credentials exist, an anonymous connection is attempted.<br><br><br>"
         )
         +

@@ -6,6 +6,7 @@ import signal
 import subprocess
 import threading
 import time
+from functools import lru_cache
 from types import SimpleNamespace
 from collections.abc import Sequence
 from typing import Any, cast
@@ -101,8 +102,10 @@ def invalidate_sudo_probe() -> None:
     global _probe_cache
     with _probe_lock:
         _probe_cache = None
+    _account_has_no_password.cache_clear()
 
 
+@lru_cache(maxsize=1)
 def _account_has_no_password() -> bool:
     passwd_bin = shutil.which("passwd")
     if not passwd_bin:

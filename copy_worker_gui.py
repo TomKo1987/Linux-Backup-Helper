@@ -21,14 +21,14 @@ from PyQt6.QtWidgets import (
 from state import apply_replacements, logger
 from themes import current_theme, font_sz
 from translations import tr
-from ui_utils import card_frame_style, _StandardKeysMixin, show_scrollable_message, ask_yes_no_scrollable
+from ui_utils import format_size, card_frame_style, _StandardKeysMixin, show_scrollable_message, ask_yes_no_scrollable
 
 from backup_lock import acquire_backup_lock, backup_lock_holder_pid, release_backup_lock
 from copy_progress import (
     BAR_RANGE, STEP_COMPARE, STEP_CONFIRM, STEP_COPY, STEP_DELETE, STEP_HOOKS, STEP_SCAN,
     STEP_SYNC, STEP_VERSIONS, ProgressModel, ProgressView, Snapshot, format_duration,
 )
-from copy_worker_core import _format_unit, _notify
+from copy_worker_core import _notify
 from copy_worker import CopyWorker, _NF_MARK, _ConfirmRequest
 
 _SEARCH_CACHE_MAX = 24
@@ -778,14 +778,14 @@ class _SummaryWidget(QWidget):
                      finished: bool = False, cancelled: bool = False) -> None:
         self.op_lbl.setText(operation)
         self.card_copied.set_val(f"{copied:,}")
-        self.card_copied.set_size(_format_unit(size_copied))
+        self.card_copied.set_size(format_size(size_copied, 2))
         self.card_skipped.set_val(f"{skipped:,}")
-        self.card_skipped.set_size(_format_unit(size_skipped))
+        self.card_skipped.set_size(format_size(size_skipped, 2))
         self.card_deleted.set_val(f"{deleted:,}")
-        self.card_deleted.set_size(_format_unit(size_deleted))
+        self.card_deleted.set_size(format_size(size_deleted, 2))
         self.card_errors.set_val(f"{errors:,}")
         self.total_lbl.setText(
-            tr("{total:,} files / {size}", total=view.files_total, size=_format_unit(size_total))
+            tr("{total:,} files / {size}", total=view.files_total, size=format_size(size_total, 2))
             if view.files_total > 0 else "")
         self._update_progress(view, title, bar_text, finished)
         self._seg_bar.set_counts((copied, skipped, deleted, errors))
@@ -845,7 +845,7 @@ class _SummaryWidget(QWidget):
         mb = bps / (1024 * 1024)
         if mb >= 0.1:
             return tr("{rate:.1f} MB/s", rate=mb)
-        return f"{_format_unit(int(bps))}/s"
+        return f"{format_size(int(bps), 2)}/s"
 
     @staticmethod
     def _fmt_files_rate(rate: float) -> str:

@@ -63,35 +63,29 @@ def is_timer_active() -> bool:
     if not scheduler_supported():
         return False
     try:
-        r = subprocess.run(
-            ["systemctl", "--user", "is-enabled", f"{_SERVICE_NAME}.timer"],
-            capture_output=True, text=True, timeout=5, env=frozen_safe_env(), check=False,
-        )
-        return r.returncode == 0 and r.stdout.strip() not in ("disabled", "masked", "invalid")
+        r = _systemctl("is-enabled", f"{_SERVICE_NAME}.timer")
     except (subprocess.SubprocessError, OSError):
         return False
+    return r.returncode == 0 and r.stdout.strip() not in ("disabled", "masked", "invalid")
+
 
 def get_next_run_time() -> str:
     if not scheduler_supported():
         return ""
     try:
-        r = subprocess.run(
-            ["systemctl", "--user", "show",
-             f"{_SERVICE_NAME}.timer", "--property=NextElapseUSecRealtime"],
-            capture_output=True, text=True, timeout=5, env=frozen_safe_env(), check=False,
-        )
-        for line in r.stdout.splitlines():
-            if line.startswith("NextElapseUSecRealtime="):
-                val = line.split("=", 1)[1].strip()
-                if val and val != "0":
-                    try:
-                        dt = datetime.fromtimestamp(int(val) / 1_000_000)
-                        return dt.strftime("%Y-%m-%d %H:%M:%S")
-                    except (ValueError, OSError, OverflowError):
-                        return val
+        r = _systemctl("show", f"{_SERVICE_NAME}.timer", "--property=NextElapseUSecRealtime")
     except (subprocess.SubprocessError, OSError):
-        pass
+        return ""
+    for line in r.stdout.splitlines():
+        if line.startswith("NextElapseUSecRealtime="):
+            val = line.split("=", 1)[1].strip()
+            if val and val != "0":
+                try:
+                    return datetime.fromtimestamp(int(val) / 1_000_000).strftime("%Y-%m-%d %H:%M:%S")
+                except (ValueError, OSError, OverflowError):
+                    return val
     return ""
+
 
 def _systemd_quote(value: str) -> str:
     escaped = (value.replace("\\", "\\\\").replace('"', '\\"')

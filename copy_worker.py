@@ -42,7 +42,7 @@ from copy_worker_core import (
 )
 from copy_worker_smb import (
     _get_smb_credentials,
-    _SmbJob, _SmbClient, _SmbScanner, _ShareProcessor
+    _SmbDir, _SmbJob, _SmbClient, _SmbScanner, _ShareProcessor
 )
 
 if TYPE_CHECKING:
@@ -1111,7 +1111,7 @@ class CopyWorker(QThread):
                 confirm=self._ask_confirm if self._interactive else None,
                 is_restore=self._is_restore,
                 cancel=self._cancel,
-                progress=self.meter.step_progress,
+                progress=self.meter.set_step,
             )
         except Exception as exc:
             logger.error("Advanced options failed: %s", exc, exc_info=True)
@@ -1147,7 +1147,7 @@ class CopyWorker(QThread):
                 ok = tracker.error_count(plan.title) == 0
             else:
                 ok = flusher is not None and flusher.counts()[2] == 0
-            deleted, errors = finalize_version(plan, ok, self._cancel, self.meter.step_progress)
+            deleted, errors = finalize_version(plan, ok, self._cancel, self.meter.set_step)
             removed.extend((d.path, d.reason, d.size) for d in deleted)
             for err in errors:
                 logger.warning("Versioned archive [%s]: %s: %s", plan.title, err.path, err.reason)
@@ -1353,9 +1353,10 @@ class CopyWorker(QThread):
 
         expanded: list[_SmbJob] = []
         scan_errors: list = []
+        smb_dirs: list[_SmbDir] = []
         if alive_tasks and not self._cancel.is_set():
             scanner = _SmbScanner(user, pw, guest, self._cancel, on_found)
-            expanded, scan_errors = scanner.resolve(alive_tasks)
+            expanded, scan_errors, smb_dirs = scanner.resolve(alive_tasks)
         smb_errors.extend(scan_errors)
 
         on_found(len(expanded) + len(smb_errors))
@@ -1364,7 +1365,7 @@ class CopyWorker(QThread):
         if self._cancel.is_set():
             return
 
-        self._copy_smb_all(expanded, smb_errors, user, pw, guest, flusher, tracker)
+        self._copy_smb_all(expanded, smb_errors, smb_dirs, user, pw, guest, flusher, tracker)
 
     def _copy_one_ssh_task(
             self,
@@ -1938,19 +1939,21 @@ class CopyWorker(QThread):
                 alive.append((s, d, t, excl))
         return alive, errors
 
-    def _copy_smb_all(self, smb_expanded: list, smb_errors: list, user: str, pw: "_SecurePw | None", guest: bool,
-                      flusher: "_Flusher", tracker: "_EntryTracker") -> None:
+    def _copy_smb_all(self, smb_expanded: list, smb_errors: list, smb_dirs: "list[_SmbDir]", user: str,
+                      pw: "_SecurePw | None", guest: bool, flusher: "_Flusher", tracker: "_EntryTracker") -> None:
         cancel = self._cancel
 
         _push_errors(flusher, tracker, smb_errors)
 
-        if not smb_expanded or cancel.is_set():
+        if not (smb_expanded or smb_dirs) or cancel.is_set():
             return
 
         share_groups: dict = {}
         for job in smb_expanded:
-            grp = share_groups.setdefault((job.host, job.share), {"get": [], "put": []})
+            grp = share_groups.setdefault((job.host, job.share), {"get": [], "put": [], "dirs": []})
             grp["get" if job.kind == "smb_get" else "put"].append(job)
+        for d in smb_dirs:
+            share_groups.setdefault((d.host, d.share), {"get": [], "put": [], "dirs": []})["dirs"].append(d)
 
         ri_cache: dict = {}
         ri_lock = threading.Lock()
@@ -1960,7 +1963,7 @@ class CopyWorker(QThread):
             try:
                 client = _SmbClient(host, share, user, pw, guest)
                 processor = _ShareProcessor(client, cancel, flusher, tracker, ri_cache, ri_lock)
-                processor.process(group["get"], group["put"])
+                processor.process(group["get"], group["put"], group["dirs"])
             except Exception as exc:
                 logger.error("SMB share error //%s/%s: %s", host, share, exc)
                 reason = tr("Share processing crashed: {exc}", exc=exc)
@@ -1968,7 +1971,7 @@ class CopyWorker(QThread):
                     ((_job.src_url if _job.kind == "smb_put"
                       else f"smb://{host}/{share}/{_job.remote_path}"), reason, _job.title)
                     for _job in group["get"] + group["put"]
-                ])
+                ] + [(_dir.src_path, reason, _dir.title) for _dir in group["dirs"]])
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(_SMB_WORKERS, len(share_groups))) as pool:
             futs = [pool.submit(run_share, h, sh) for h, sh in share_groups if not cancel.is_set()]

@@ -18,7 +18,6 @@ from drive_utils import is_smb, is_ssh, build_rsync_list_cmd, get_mounts, _SSH_U
 from state import logger, frozen_safe_env, _current_umask
 from translations import tr
 from translations_backup import register_backup_translations
-from ui_utils import format_size
 
 VERSION_INCOMPLETE_MARK = ".backup-helper-incomplete"
 
@@ -213,8 +212,8 @@ class SleepInhibitor:
         if self._held:
             return
         try:
-            from PyQt6.QtDBus import QDBusConnection, QDBusInterface
-            bus = QDBusConnection.systemBus()
+            from PyQt6.QtDBus import QDBusConnection, QDBusInterface, QDBusMessage
+            bus: QDBusConnection = QDBusConnection.systemBus()
             if not bus.isConnected():
                 return
             iface = QDBusInterface("org.freedesktop.login1", "/org/freedesktop/login1",
@@ -223,7 +222,7 @@ class SleepInhibitor:
                 return
             reply = iface.call("Inhibit", "sleep:shutdown", "Backup Helper", reason, "block")
             arguments = reply.arguments()
-            if arguments:
+            if reply.type() == QDBusMessage.MessageType.ReplyMessage and arguments:
                 self._held = [iface, reply, arguments[0]]
         except Exception as exc:
             logger.debug("sleep inhibitor unavailable: %s", exc)
@@ -817,10 +816,6 @@ def _apply_dir_attrs(entries: list[tuple[str, str, int, int, int, int, int]]) ->
                 os.utime(path, ns=(atime_ns, mtime_ns))
             except OSError as exc:
                 logger.debug("utime %s failed: %s", path, exc)
-
-
-def _format_unit(value: float) -> str:
-    return format_size(value, 2)
 
 
 @lru_cache(maxsize=1)

@@ -2,17 +2,14 @@ import hmac
 import json
 import shutil
 import subprocess
-import threading
 from functools import lru_cache
 
-import keyring
 from PyQt6.QtCore import Qt
 from PyQt6.QtGui import QCloseEvent
 from PyQt6.QtWidgets import (
     QCheckBox, QDialog, QErrorMessage, QHBoxLayout, QLabel,
     QLineEdit, QMessageBox, QPushButton, QVBoxLayout,
 )
-from keyring.errors import PasswordDeleteError, KeyringError
 
 from state import logger, _USER, frozen_safe_env
 from sudo_password import SecureString
@@ -24,11 +21,10 @@ __all__ = ["SambaPasswordManager", "SambaPasswordDialog"]
 
 _KWALLET_TIMEOUT  = 2
 _KWALLET_WALLET   = "kdewallet"
+_SECRET_TIMEOUT   = 15
 _KEYRING_SERVICE  = "backup-helper-samba"
+_KEYRING_LABEL    = "Backup Helper Samba"
 _KEYRING_USER_KEY = f"{_USER}__samba_username"
-
-_keyring_init_lock = threading.Lock()
-_keyring_ready     = threading.Event()
 
 
 @lru_cache(maxsize=1)
@@ -36,36 +32,51 @@ def _kwallet_available() -> bool:
     return shutil.which("kwallet-query") is not None
 
 
-def _init_keyring() -> None:
-    if _keyring_ready.is_set():
-        return
-    with _keyring_init_lock:
-        if _keyring_ready.is_set():
-            return
-        try:
-            from keyring.backends import SecretService
-            keyring.set_keyring(SecretService.Keyring())
-        except Exception as exc:
-            logger.debug("Could not set SecretService keyring backend: %s", exc)
-        finally:
-            _keyring_ready.set()
+@lru_cache(maxsize=1)
+def _secret_tool() -> str | None:
+    return shutil.which("secret-tool")
+
+
+def _run_secret_tool(args: list[str], input_data: str | None = None) -> "subprocess.CompletedProcess | None":
+    tool = _secret_tool()
+    if tool is None:
+        return None
+    try:
+        return subprocess.run([tool, *args], input=input_data, capture_output=True, text=True,
+                              timeout=_SECRET_TIMEOUT, check=False, env=frozen_safe_env())
+    except (OSError, subprocess.SubprocessError) as exc:
+        logger.debug("secret-tool error: %s", exc)
+        return None
+
+
+def _keyring_get(account: str) -> str | None:
+    result = _run_secret_tool(["lookup", "service", _KEYRING_SERVICE, "username", account])
+    if result is None or result.returncode != 0 or not result.stdout:
+        return None
+    return result.stdout
+
+
+def _keyring_set(account: str, secret: str) -> bool:
+    result = _run_secret_tool(["store", f"--label={_KEYRING_LABEL}", "service", _KEYRING_SERVICE,
+                               "username", account], input_data=secret)
+    if result is None or result.returncode != 0:
+        if result is not None:
+            logger.error("secret-tool store failed: %s", result.stderr.strip())
+        return False
+    return True
+
+
+def _keyring_clear(account: str) -> bool:
+    result = _run_secret_tool(["clear", "service", _KEYRING_SERVICE, "username", account])
+    return result is not None and result.returncode == 0
 
 
 def _keyring_backend_name() -> str:
-    try:
-        backend = keyring.get_keyring()
-    except (KeyringError, ImportError, RuntimeError):
-        return ""
-    return f"{type(backend).__module__}.{type(backend).__name__}"
+    return "libsecret (secret-tool)" if _secret_tool() else ""
 
 
 def keyring_is_secure() -> bool:
-    name = _keyring_backend_name().lower()
-    if not name:
-        return False
-    if "keyrings.alt" in name or "plaintext" in name or "fail" in name or "null" in name:
-        return False
-    return True
+    return _secret_tool() is not None
 
 
 class _VerifyPasswordDialog(QDialog):
@@ -158,7 +169,6 @@ class SambaPasswordManager:
 
     def __init__(self) -> None:
         self._cached_kwallet_entry: str | None = None
-        _init_keyring()
 
     @staticmethod
     def _run_kwallet(args: list[str], input_data: str | None = None) -> str | None:
@@ -219,18 +229,12 @@ class SambaPasswordManager:
             secure = SecureString(password)
             del password
             return (username or _USER), secure, True
-        try:
-            stored_user = keyring.get_password(_KEYRING_SERVICE, _KEYRING_USER_KEY) or _USER
-            pw = keyring.get_password(_KEYRING_SERVICE, stored_user)
-            if pw:
-                if not keyring_is_secure():
-                    logger.warning("Samba credentials were read from an unencrypted keyring backend (%s).",
-                                   _keyring_backend_name() or "unknown")
-                secure = SecureString(pw)
-                del pw
-                return stored_user, secure, False
-        except Exception as exc:
-            logger.exception("Failed to retrieve from system keyring: %s", exc)
+        stored_user = _keyring_get(_KEYRING_USER_KEY) or _USER
+        pw = _keyring_get(stored_user)
+        if pw:
+            secure = SecureString(pw)
+            del pw
+            return stored_user, secure, False
         return None, None, False
 
     def save_credentials(self, username: str, password: str) -> None:
@@ -242,38 +246,26 @@ class SambaPasswordManager:
             entry = self._find_kwallet_entry() or f"smb-{username}"
             self._write_to_kwallet(entry, username, password)
         else:
-            if not keyring_is_secure():
+            if not (_keyring_set(username, password) and _keyring_set(_KEYRING_USER_KEY, username)):
                 raise RuntimeError(tr(
                     "No secure password store is available (backend: {b}). Install/enable a "
                     "keyring daemon such as gnome-keyring or KWallet — the password will NOT "
                     "be written to an unencrypted file.", b=_keyring_backend_name() or "none"))
-            try:
-                keyring.set_password(_KEYRING_SERVICE, username, password)
-                keyring.set_password(_KEYRING_SERVICE, _KEYRING_USER_KEY, username)
-                logger.info("Saved Samba credentials to system keyring for user '%s'.", username)
-            except Exception as exc:
-                logger.exception("Failed to save to system keyring: %s", exc)
-                raise
+            logger.info("Saved Samba credentials to system keyring for user '%s'.", username)
 
     def delete_credentials(self, username: str) -> bool:
         self._cached_kwallet_entry = None
-        try:
-            keyring.delete_password(_KEYRING_SERVICE, username)
-            try:
-                keyring.delete_password(_KEYRING_SERVICE, _KEYRING_USER_KEY)
-            except (PasswordDeleteError, KeyringError):
-                pass
-            logger.info("Deleted Samba credentials for '%s' from system keyring.", username)
-            return True
-        except PasswordDeleteError:
+        if _keyring_get(username) is None:
             logger.warning("Credentials for '%s' not found in keyring.", username)
             return False
-        except Exception as exc:
-            logger.error("Error deleting from keyring: %s", exc)
+        if not _keyring_clear(username):
+            logger.error("Error deleting '%s' from keyring.", username)
             return False
+        _keyring_clear(_KEYRING_USER_KEY)
+        logger.info("Deleted Samba credentials for '%s' from system keyring.", username)
+        return True
 
 
-# noinspection PyUnresolvedReferences
 class SambaPasswordDialog(_StandardKeysMixin, QDialog):
 
     @classmethod
@@ -378,10 +370,11 @@ class SambaPasswordDialog(_StandardKeysMixin, QDialog):
         layout.addStretch()
 
         if self._first_setup and self._kwallet_avail:
-            self._store_in_kwallet = QCheckBox(tr("Store in KWallet (recommended)"))
-            self._store_in_kwallet.setChecked(True)
-            self._store_in_kwallet.setStyleSheet(f"color:{t['accent']};")
-            layout.addWidget(self._store_in_kwallet)
+            kwallet_cb = QCheckBox(tr("Store in KWallet (recommended)"))
+            kwallet_cb.setChecked(True)
+            kwallet_cb.setStyleSheet(f"color:{t['accent']};")
+            self._store_in_kwallet = kwallet_cb
+            layout.addWidget(kwallet_cb)
 
         btn_row = QHBoxLayout()
         close_btn = QPushButton(tr("Close"))

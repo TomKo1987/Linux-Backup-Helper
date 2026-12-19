@@ -1,8 +1,8 @@
 import re
 import shlex
 import threading
-
 from typing import Any, cast
+
 from PyQt6.QtCore import Qt
 from PyQt6.QtWidgets import (
     QAbstractItemView, QDialog, QHBoxLayout, QInputDialog,
@@ -31,11 +31,6 @@ _SHELL_HINT = ("Commands run directly. If they contain shell syntax (&amp;&amp;,
 
 
 def _needs_shell(cmd: str) -> bool:
-    """True, wenn der Hook echte Shell-Syntax enthaelt (&&, |, ;, >, $VAR, `..`, ~, Globs).
-
-    Kommandos mit fuehrendem sudo/doas loesen die Shell nur durch Operatoren aus; so bleibt der
-    sudo-Passwortmechanismus von run_user_command fuer einfache Aufrufe erhalten.
-    """
     try:
         lex = shlex.shlex(cmd, posix=False, punctuation_chars=True)
         tokens = list(lex)

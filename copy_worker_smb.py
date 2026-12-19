@@ -10,7 +10,7 @@ import time
 from dataclasses import dataclass
 from functools import partial
 from itertools import groupby
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from typing import ClassVar, Protocol, TYPE_CHECKING
 
 from copy_worker_core import (
@@ -43,6 +43,8 @@ _SMB_PUT_DONE_RE = re.compile(r"^putting file (?P<local>.+) as (?P<remote>\\.+) 
 _SMB_PROTO_RE = re.compile(
     r"protocol negotiation failed|NT_STATUS_INVALID_NETWORK_RESPONSE|NT_STATUS_NOT_SUPPORTED", re.I)
 _SMB_MKDIR_LINE_RE = re.compile(r"making remote directory|mkdir failed on directory|creating remote directory", re.I)
+_SMB_TOP_MISSING_RE = re.compile(r"^cd .*NT_STATUS_OBJECT_(?:NAME|PATH)_NOT_FOUND")
+_SMB_MKDIR_FAIL_RE = re.compile(r"^(?P<status>NT_STATUS_[A-Z0-9_]+) making remote directory (?P<path>\\.*)$")
 
 
 def _smb_ls_body(line: str) -> str:
@@ -128,6 +130,15 @@ def _smb_path_excluded(full_url: str, excludes: frozenset) -> bool:
     return any(full_url.startswith(ex + "/") for ex in excludes)
 
 
+@dataclass(frozen=True, slots=True)
+class _SmbDir:
+    src_path:    str
+    host:        str
+    share:       str
+    remote_path: str
+    title:       str = ""
+
+
 @dataclass
 class _SmbJob:
     src_url:      str
@@ -170,19 +181,41 @@ def _build_smb_get_cmds(jobs: list[_SmbJob]) -> str:
     return "\n".join(lines)
 
 
-def _build_smb_put_cmds(jobs: list[_SmbJob]) -> str:
-    dirs_to_make = sorted({os.path.dirname(j.remote_path).replace("\\", "/").strip("/") for j in jobs})
-    seen = set()
-    cmds = []
-    for d in dirs_to_make:
+def _mkdir_lines(dirs: Iterable[str]) -> list[str]:
+    seen: set[str] = set()
+    lines: list[str] = []
+    for d in sorted(dirs):
         if not d:
             continue
         parts = d.split("/")
         for i in range(1, len(parts) + 1):
             p = "/".join(parts[:i])
             if p not in seen:
-                cmds.append(f'mkdir "{_q(p)}"')
                 seen.add(p)
+                lines.append(f'mkdir "{_q(p)}"')
+    return lines
+
+
+def _build_smb_mkdir_cmds(dirs: "list[_SmbDir]") -> str:
+    return "\n".join([*_mkdir_lines(d.remote_path for d in dirs), "exit\n"])
+
+
+def _smb_mkdir_failures(stdout: str, stderr: str) -> "tuple[dict[str, str], bool]":
+    failed: dict[str, str] = {}
+    other = False
+    for line in f"{stdout}\n{stderr}".splitlines():
+        line = line.rstrip()
+        m = _SMB_MKDIR_FAIL_RE.match(line)
+        if m:
+            if m.group("status") != "NT_STATUS_OBJECT_NAME_COLLISION":
+                failed[m.group("path").replace("\\", "/").strip("/")] = m.group("status")
+        elif _SMB_STATUS_TOKEN_RE.search(line):
+            other = True
+    return failed, other
+
+
+def _build_smb_put_cmds(jobs: list[_SmbJob]) -> str:
+    cmds = _mkdir_lines({os.path.dirname(j.remote_path).replace("\\", "/").strip("/") for j in jobs})
     curr_l, curr_r = None, None
     for j in sorted(jobs, key=lambda x: (os.path.dirname(x.remote_path), x.src_url)):
         local_dir = os.path.dirname(j.src_url)
@@ -419,9 +452,10 @@ class _SmbScanner:
         if self._progress_cb:
             self._progress_cb(cur)
 
-    def resolve(self, jobs) -> tuple[list, list]:
+    def resolve(self, jobs) -> tuple[list, list, list]:
         expanded: list = []
         errors: list = []
+        dirs: list = []
         seen_get: set = set()
         tasks: list[Callable[[], None]] = []
 
@@ -447,11 +481,14 @@ class _SmbScanner:
                         errors.append((src, tr("Path does not exist — skipping"), title))
                     self._report(1)
                     continue
-                fn = self._do_put_file if os.path.isfile(src) else self._do_put_dir
-                tasks.append(partial(fn, src, host, share, rpath, title, expanded, excludes))
+                if os.path.isfile(src):
+                    tasks.append(partial(self._do_put_file, src, host, share, rpath, title, expanded, excludes))
+                else:
+                    tasks.append(partial(self._do_put_dir, src, host, share, rpath, title, expanded, errors, dirs,
+                                         excludes))
 
         if self._cancel.is_set():
-            return [], []
+            return [], [], []
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=_SMB_WORKERS) as pool:
             futs = [pool.submit(fn) for fn in tasks if not self._cancel.is_set()]
@@ -467,7 +504,7 @@ class _SmbScanner:
                     with self._result_lock:
                         errors.append((tr("smb scan error"), str(exc), ""))
 
-        return ([], []) if self._cancel.is_set() else (expanded, errors)
+        return ([], [], []) if self._cancel.is_set() else (expanded, errors, dirs)
 
     def _cached(self, cache: dict, host: str, share: str, rpath: str, load, cancelled):
         ck = f"{host}:{share}:{rpath}"
@@ -514,6 +551,7 @@ class _SmbScanner:
             if idx is None:
                 lerr.append((src_url, "NT_STATUS_HOST_UNREACHABLE", title))
             else:
+                _ensure_dir(dst)
                 if ls_problem:
                     lerr.append((src_url, tr("Directory listing incomplete: {err}", err=ls_problem), title))
                 prefix = rpath.rstrip("/") + "/" if rpath else ""
@@ -564,22 +602,27 @@ class _SmbScanner:
                                     local_size=local_sz, local_mtime=local_mt))
         self._report(1)
 
-    def _do_put_dir(self, src, host, share, rpath, title, expanded, excludes: frozenset = frozenset()) -> None:
+    def _do_put_dir(self, src: str, host: str, share: str, rpath: str, title: str, expanded: list, errors: list,
+                    dirs: list, excludes: frozenset = frozenset()) -> None:
         lexp: list = []
-        stack: list = [src]
+        ldirs: list = []
+        lerr: list = []
         src_prefix_len = len(src) if src.endswith(os.sep) else len(src) + 1
 
-        seen_inos: set = set()
         try:
             st = os.stat(src)
-            seen_inos.add((st.st_dev, st.st_ino))
+            chain: frozenset = frozenset({(st.st_dev, st.st_ino)})
         except OSError:
-            pass
+            chain = frozenset()
+        stack: list = [(src, chain)]
 
         while stack:
             if self._cancel.is_set():
                 break
-            current_dir = stack.pop()
+            current_dir, chain = stack.pop()
+            remote_dir = f"{rpath}/{current_dir[src_prefix_len:]}".replace(os.sep, "/").strip("/")
+            if remote_dir:
+                ldirs.append(_SmbDir(current_dir, host, share, remote_dir, title))
             try:
                 with os.scandir(current_dir) as it:
                     for e in it:
@@ -591,22 +634,26 @@ class _SmbScanner:
                             continue
                         if stat.S_ISDIR(e_st.st_mode):
                             ino = (e_st.st_dev, e_st.st_ino)
-                            if ino in seen_inos:
-                                continue
-                            seen_inos.add(ino)
-                            stack.append(e.path)
+                            if ino not in chain:
+                                stack.append((e.path, chain | {ino}))
                         elif stat.S_ISREG(e_st.st_mode):
                             rel = e.path[src_prefix_len:]
                             rp = f"{rpath}/{rel}".replace(os.sep, "/").lstrip("/")
                             lexp.append(_SmbJob(e.path, "", "smb_put", host, share, rp, title=title,
                                                 local_size=e_st.st_size, local_mtime=int(e_st.st_mtime)))
-            except (PermissionError, FileNotFoundError, NotADirectoryError):
+            except (FileNotFoundError, NotADirectoryError):
                 pass
+            except PermissionError:
+                logger.warning("SMB put scan %s: permission denied", current_dir)
+                lerr.append((current_dir, tr("Permission denied — directory not readable"), title))
             except OSError as exc:
                 logger.warning("SMB put scan %s: %s", current_dir, exc)
+                lerr.append((current_dir, str(exc), title))
         with self._result_lock:
             expanded.extend(lexp)
-        self._report(len(lexp))
+            dirs.extend(ldirs)
+            errors.extend(lerr)
+        self._report(len(lexp) + len(lerr))
 
 
 class _ShareProcessor:
@@ -630,13 +677,14 @@ class _ShareProcessor:
     def share(self) -> str:
         return self._client.share
 
-    def process(self, get_jobs: list, put_jobs: list) -> None:
+    def process(self, get_jobs: list, put_jobs: list, dirs: "list[_SmbDir] | None" = None) -> None:
         if self._cancel.is_set():
             return
 
         get_jobs, unsafe_get_errors = self._split_unsafe(get_jobs, is_get=True)
         put_jobs, unsafe_put_errors = self._split_unsafe(put_jobs, is_get=False)
-        unsafe_errors = unsafe_get_errors + unsafe_put_errors
+        dirs, unsafe_dir_errors = self._split_unsafe_dirs(dirs or [])
+        unsafe_errors = unsafe_get_errors + unsafe_put_errors + unsafe_dir_errors
 
         sk_immediate: list = []
         get_transfer: list = []
@@ -651,39 +699,43 @@ class _ShareProcessor:
 
         put_transfer: list = []
         put_unreachable_errors: list = []
-        if put_jobs:
-            ri = self._remote_index(put_jobs)
-            for j in put_jobs:
-                if j.local_size >= 0:
-                    local_sz = j.local_size
-                else:
-                    try:
-                        local_sz = os.stat(j.src_url).st_size
-                    except OSError:
-                        local_sz = 0
-                self._url_title[j.src_url] = (j.title, local_sz)
-                if ri is None:
-                    put_unreachable_errors.append((j.src_url, "NT_STATUS_HOST_UNREACHABLE"))
-                    continue
-                remote_sz, remote_mtime = ri.get(j.remote_path.replace("\\", "/").lstrip("/"), (-1, -1))
-                same_size = local_sz == remote_sz
-                local_mt = j.local_mtime
-                if local_mt < 0:
-                    try:
-                        local_mt = int(os.stat(j.src_url).st_mtime)
-                    except OSError:
-                        local_mt = -1
-                remote_not_older = (
-                    remote_mtime >= 0 and local_mt >= 0
-                    and remote_mtime >= local_mt - _SMB_MTIME_TOLERANCE
-                )
-                mtime_unknown = remote_mtime < 0 or local_mt < 0
-                if same_size and (remote_not_older or mtime_unknown):
-                    sk_immediate.append((j.src_url, tr("Up to date")))
-                else:
-                    put_transfer.append(j)
+        ri: dict | None = {}
+        if put_jobs or dirs:
+            ri = self._remote_index(put_jobs, dirs)
             if ri is None:
                 self._unreachable.set()
+                for d in dirs:
+                    self._url_title[d.src_path] = (d.title, 0)
+                    put_unreachable_errors.append((d.src_path, "NT_STATUS_HOST_UNREACHABLE"))
+        for j in put_jobs:
+            if j.local_size >= 0:
+                local_sz = j.local_size
+            else:
+                try:
+                    local_sz = os.stat(j.src_url).st_size
+                except OSError:
+                    local_sz = 0
+            self._url_title[j.src_url] = (j.title, local_sz)
+            if ri is None:
+                put_unreachable_errors.append((j.src_url, "NT_STATUS_HOST_UNREACHABLE"))
+                continue
+            remote_sz, remote_mtime = ri.get(j.remote_path.replace("\\", "/").lstrip("/"), (-1, -1))
+            same_size = local_sz == remote_sz
+            local_mt = j.local_mtime
+            if local_mt < 0:
+                try:
+                    local_mt = int(os.stat(j.src_url).st_mtime)
+                except OSError:
+                    local_mt = -1
+            remote_not_older = (
+                remote_mtime >= 0 and local_mt >= 0
+                and remote_mtime >= local_mt - _SMB_MTIME_TOLERANCE
+            )
+            mtime_unknown = remote_mtime < 0 or local_mt < 0
+            if same_size and (remote_not_older or mtime_unknown):
+                sk_immediate.append((j.src_url, tr("Up to date")))
+            else:
+                put_transfer.append(j)
 
         all_errors = unsafe_errors + put_unreachable_errors
         if all_errors and not self._cancel.is_set():
@@ -699,6 +751,9 @@ class _ShareProcessor:
                 if d:
                     _ensure_dir(d)
             self._run_batches(get_transfer, is_get=True)
+
+        if dirs and ri is not None and not self._cancel.is_set():
+            self._make_dirs(self._missing_dirs(dirs, ri, put_transfer))
 
         if put_transfer and not self._cancel.is_set():
             self._run_batches(put_transfer, is_get=False)
@@ -732,11 +787,91 @@ class _ShareProcessor:
                 safe.append(j)
         return safe, errors
 
-    def _remote_index(self, put_jobs: "list[_SmbJob]") -> "dict | None":
+    def _split_unsafe_dirs(self, dirs: "list[_SmbDir]") -> "tuple[list[_SmbDir], list]":
+        safe: list[_SmbDir] = []
+        errors: list = []
+        seen: set[str] = set()
+        for d in dirs:
+            if d.remote_path in seen:
+                continue
+            seen.add(d.remote_path)
+            if '"' in d.remote_path:
+                reason = tr('Skipped: filename contains a double quote (") which smbclient cannot safely escape')
+            elif "\\" in d.remote_path:
+                reason = tr('Skipped: filename contains a backslash (\\) which SMB cannot store')
+            else:
+                safe.append(d)
+                continue
+            self._url_title[d.src_path] = (d.title, 0)
+            errors.append((d.src_path, reason))
+        return safe, errors
+
+    @staticmethod
+    def _missing_dirs(dirs: "list[_SmbDir]", ri: dict, put_transfer: "list[_SmbJob]") -> "list[_SmbDir]":
+        implied: set[str] = set()
+        for j in put_transfer:
+            d = os.path.dirname(j.remote_path).replace("\\", "/").strip("/")
+            while d and d not in implied:
+                implied.add(d)
+                d = d.rpartition("/")[0]
+        return [d for d in dirs if d.remote_path not in implied and ri.get(d.remote_path, (0, 0))[0] >= 0]
+
+    def _dir_errors(self, items: "list[tuple[_SmbDir, str]]") -> None:
+        er_c: list = []
+        for d, reason in items:
+            self._url_title[d.src_path] = (d.title, 0)
+            er_c.append((d.src_path, reason))
+        if er_c:
+            self._record([], [], er_c)
+
+    def _make_dirs(self, dirs: "list[_SmbDir]") -> None:
+        stack = [dirs[i: i + _SMB_CHUNK] for i in range(0, len(dirs), _SMB_CHUNK)]
+        stack.reverse()
+        while stack:
+            batch = stack.pop()
+            if self._cancel.is_set():
+                return
+            if self._unreachable.is_set():
+                self._dir_errors([(d, "NT_STATUS_HOST_UNREACHABLE") for d in batch])
+                continue
+            ok, err, out = self._client.run_ex(_build_smb_mkdir_cmds(batch),
+                                               max(_SMB_TIMEOUT, len(batch) * _SMB_FILE_SECS), cancel=self._cancel)
+            if self._cancel.is_set():
+                return
+            if ok:
+                continue
+            if _is_unreachable(err):
+                self._unreachable.set()
+                self._dir_errors([(d, "NT_STATUS_HOST_UNREACHABLE") for d in batch])
+                continue
+            failed, other = _smb_mkdir_failures(out, err)
+            if failed and not other:
+                roots: list[str] = []
+                items: list = []
+                for d in sorted(batch, key=lambda x: x.remote_path):
+                    if any(d.remote_path.startswith(r + "/") for r in roots):
+                        continue
+                    parts = d.remote_path.split("/")
+                    status = next((failed[q] for q in ("/".join(parts[:i]) for i in range(1, len(parts) + 1))
+                                   if q in failed), None)
+                    if status is not None:
+                        roots.append(d.remote_path)
+                        items.append((d, status))
+                self._dir_errors(items)
+            elif len(batch) == 1:
+                self._dir_errors([(batch[0], err)])
+            else:
+                mid = len(batch) // 2
+                stack.append(batch[mid:])
+                stack.append(batch[:mid])
+
+    def _remote_index(self, put_jobs: "list[_SmbJob]", dirs: "list[_SmbDir] | None" = None) -> "dict | None":
         needed: set[str] = set()
         for pj in put_jobs:
             rdir: str = os.path.dirname(pj.remote_path).replace("\\", "/")
             needed.add(rdir.split("/")[0])
+        for d in dirs or ():
+            needed.add(d.remote_path.split("/")[0])
         merged: dict = {}
         for top in needed:
             key = f"{self.host}:{self.share}:{top}"
@@ -745,8 +880,8 @@ class _ShareProcessor:
             if cached is _CACHE_MISS:
                 cached, problem = self._client.ls_index_ex(top)
                 if cached is not None and problem:
-                    logger.warning("SMB remote index //%s/%s (top=%r) incomplete: %s",
-                                   self.host, self.share, top, problem)
+                    log = logger.debug if _SMB_TOP_MISSING_RE.match(problem) else logger.warning
+                    log("SMB remote index //%s/%s (top=%r) incomplete: %s", self.host, self.share, top, problem)
                 if cached is None:
                     logger.warning("SMB remote index unreachable //%s/%s (top=%r)", self.host, self.share, top)
                     return None

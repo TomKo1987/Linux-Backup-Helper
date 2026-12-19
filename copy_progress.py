@@ -114,10 +114,6 @@ class ProgressMeter:
         with self._lock:
             self._apply_step(step, done, total)
 
-    def step_progress(self, step: str, done: int, total: int) -> None:
-        with self._lock:
-            self._apply_step(step, done, total)
-
     def _apply_step(self, step: str, done: int, total: int) -> None:
         if step in _COUNTED_STEPS:
             if step == STEP_DELETE:

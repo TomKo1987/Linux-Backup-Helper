@@ -20,7 +20,6 @@ from ui_utils import ask_yes_no, block_set, btn_row, header_bar_style, _Standard
 _COLS_NARROW, _COLS_WIDE = 2, 4
 
 
-# noinspection PyUnresolvedReferences
 class _BaseCheckboxWindow(_StandardKeysMixin, QDialog):
     _window_title: str = ""
     _cols_key:     str = "backup_window_columns"
@@ -151,18 +150,20 @@ class _BaseCheckboxWindow(_StandardKeysMixin, QDialog):
 
         next_cols = _COLS_NARROW if self.cols == _COLS_WIDE else _COLS_WIDE
 
-        self._selectall = QCheckBox(tr("Select All"))
-        self._selectall.clicked.connect(self._toggle_all)
+        selectall = QCheckBox(tr("Select All"))
+        selectall.clicked.connect(self._toggle_all)
+        self._selectall = selectall
 
-        self._col_btn = QPushButton(tr("{n} Columns", n=next_cols))
-        self._col_btn.clicked.connect(self._toggle_cols)
+        col_btn = QPushButton(tr("{n} Columns", n=next_cols))
+        col_btn.clicked.connect(self._toggle_cols)
+        self._col_btn = col_btn
 
-        self._top_hbox.addWidget(self._selectall)
+        self._top_hbox.addWidget(selectall)
         for w in self._extra_top_widgets():
             self._top_hbox.addStretch(1)
             self._top_hbox.addWidget(w)
         self._top_hbox.addStretch(1)
-        self._top_hbox.addWidget(self._col_btn)
+        self._top_hbox.addWidget(col_btn)
 
     def _populate_checkboxes(self, grid: QGridLayout) -> int:
         tips = self._tips() or {}
@@ -310,7 +311,7 @@ class _CopyMixin(_BaseCheckboxWindow):
             QMessageBox.information(self, tr("Note"), tr("Nothing selected."))
             return
 
-        is_restore = bool(getattr(self, "_is_restore", False))
+        is_restore = self._is_restore
         if is_restore and ask_yes_no(
                 self, tr("Restore"),
                 tr("Restore selected entries? Existing files with the same name will be overwritten."),
