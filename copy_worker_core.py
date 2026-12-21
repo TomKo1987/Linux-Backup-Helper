@@ -257,40 +257,29 @@ def _nearest_existing(path: str) -> str:
 def _check_destination_space(tasks: list[tuple]) -> list[str]:
     checked: set[str] = set()
     warnings: list[str] = []
-    for _src, dst_raw, _title, *_ in tasks:
-        dsts = dst_raw if isinstance(dst_raw, (list, tuple)) else (dst_raw,)
-        for raw in dsts:
-            dst = str(raw).strip()
-            if not dst or is_smb(dst) or is_ssh(dst):
-                continue
-            path = os.path.abspath(os.path.expanduser(dst))
-            if path in checked:
-                continue
-            checked.add(path)
-            probe = _nearest_existing(path)
-            if not probe:
-                continue
-            try:
-                usage = shutil.disk_usage(probe)
-                if usage.free < _MIN_FREE:
-                    free_mb = usage.free // (1024 * 1024)
-                    warnings.append(
-                        tr("• {dst!r}  —  only {free_mb:,} MB free", dst=path, free_mb=free_mb)
-                    )
-            except OSError as exc:
-                logger.debug("_check_destination_space: cannot check %r: %s", path, exc)
+    for _src, path, *_ in tasks:
+        if is_smb(path) or is_ssh(path) or path in checked:
+            continue
+        checked.add(path)
+        probe = _nearest_existing(path)
+        if not probe:
+            continue
+        try:
+            usage = shutil.disk_usage(probe)
+        except OSError as exc:
+            logger.debug("_check_destination_space: cannot check %r: %s", path, exc)
+            continue
+        if usage.free < _MIN_FREE:
+            free_mb = usage.free // (1024 * 1024)
+            warnings.append(tr("• {dst!r}  —  only {free_mb:,} MB free", dst=path, free_mb=free_mb))
     return warnings
 
 
-_CACHE_MISS = object()
 _O_NOATIME  = getattr(os, "O_NOATIME", 0)
 _PID        = os.getpid()
 _EUID       = os.geteuid()
-_tls        = threading.local()
 _TIME_CHECK_EVERY = 32
-_SEEN_DIRS_TLS_MAX = 4096
-_seen_dirs_global: set[str] = set()
-_seen_dirs_lock = threading.Lock()
+_seen_dirs: set[str] = set()
 
 
 def _find_ram_dir() -> str | None:
@@ -311,14 +300,13 @@ def _scan_dir_entries(src: str, dst: str, excl: frozenset, cancel: threading.Eve
     skip     = _should_skip
     is_set   = cancel.is_set
     has_excl = bool(excl)
-    tmp_re   = _TMP_NAME_RE
     dst_pre  = dst if dst.endswith(os.sep) else dst + os.sep
     with os.scandir(src) as it:
         for e in it:
             if is_set():
                 break
             name = e.name
-            tmp = name.endswith(".part") and tmp_re.search(name) is not None
+            tmp = _is_tmp_name(name)
             if tmp or skip(name):
                 if filtered is not None and not tmp:
                     try:
@@ -390,8 +378,7 @@ def link_dest_candidate(dst: str) -> "str | None":
 
 
 def _reset_dir_caches() -> None:
-    with _seen_dirs_lock:
-        _seen_dirs_global.clear()
+    _seen_dirs.clear()
     with _hardlinks_lock:
         _hardlinks.clear()
     with _mtime_tol_lock:
@@ -704,28 +691,14 @@ def _tmp_path(dst: str, suffix: str) -> str:
 
 
 def _ensure_dir(path: str) -> bool:
-    if not path:
+    if not path or path in _seen_dirs:
         return True
-    try:
-        seen: set = _tls.seen_dirs
-    except AttributeError:
-        seen = _tls.seen_dirs = set()
-    if path in seen:
-        return True
-    if len(seen) >= _SEEN_DIRS_TLS_MAX:
-        seen.clear()
-    with _seen_dirs_lock:
-        if path in _seen_dirs_global:
-            seen.add(path)
-            return True
     try:
         os.makedirs(path, exist_ok=True)
     except OSError as exc:
         logger.error("mkdir %s: %s", path, exc)
         return False
-    with _seen_dirs_lock:
-        _seen_dirs_global.add(path)
-    seen.add(path)
+    _seen_dirs.add(path)
     return True
 
 
@@ -762,8 +735,7 @@ def _make_new_dir(path: str) -> "bool | None":
         except OSError as exc:
             logger.error("mkdir %s: %s", path, exc)
             return None
-        with _seen_dirs_lock:
-            _seen_dirs_global.add(path)
+        _seen_dirs.add(path)
         return True
     return None
 
@@ -998,7 +970,8 @@ def _q(s: str) -> str:
     return s.replace("\n", "").replace("\r", "").replace("\\", "/").replace('"', '\\"')
 
 
-def _run_futures(futs: list, cancel: threading.Event, tag: str = "worker") -> None:
+def _run_futures(futs: list, cancel: threading.Event, tag: str = "worker") -> list[Exception]:
+    failures: list[Exception] = []
     cancelled = False
     for fut in concurrent.futures.as_completed(futs):
         if not cancelled and cancel.is_set():
@@ -1010,7 +983,9 @@ def _run_futures(futs: list, cancel: threading.Event, tag: str = "worker") -> No
         except concurrent.futures.CancelledError:
             pass
         except Exception as exc:
-            logger.error("%s: %s", tag, exc)
+            logger.error("%s: %s", tag, exc, exc_info=exc)
+            failures.append(exc)
+    return failures
 
 
 def _silent_unlink(path: str) -> None:

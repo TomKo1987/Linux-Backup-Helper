@@ -15,7 +15,7 @@ from typing import ClassVar, Protocol, TYPE_CHECKING
 
 from copy_worker_core import (
     _SMB_WORKERS, _SMB_TIMEOUT, _SMB_LS_INDEX_TIMEOUT, _SMB_FILE_SECS, _SMB_CHUNK, _SMB_MIN_BYTES_PER_SEC,
-    _SHM_DIR, _smb_procs, _smb_procs_lock, _SMB_LINE_RE, _should_skip, _CACHE_MISS,
+    _SHM_DIR, _smb_procs, _smb_procs_lock, _SMB_LINE_RE, _should_skip,
     _is_unreachable, _parse_smb, _q, _run_futures, _ensure_dir, _silent_unlink, _write_all,
     _parse_smb_mtime, _SMB_MTIME_TOLERANCE, _tmp_path, _SMB_STATUS_TOKEN_RE
 )
@@ -343,15 +343,14 @@ class _SmbClient:
         ok, err, _out = self.run_ex(cmds, timeout, cancel)
         return ok, err
 
-    def ls_index_ex(self, base: str) -> "tuple[dict | None, str]":
+    def ls_index_ex(self, base: str, cancel: "threading.Event | None" = None) -> "tuple[dict[str, tuple[int, int]] | None, str]":
         base = base.replace("\\", "/").rstrip("/")
         cmd = (f'recurse on\nprompt off\ncd "{_q(base)}"\nls\n' if base else "recurse on\nprompt off\nls\n")
-        proc, stdout, stderr = self._run_with_creds(cmd, _SMB_LS_INDEX_TIMEOUT)
+        proc, stdout, stderr = self._run_with_creds(cmd, _SMB_LS_INDEX_TIMEOUT, cancel=cancel)
         if proc is None:
             if stderr == "timeout":
-                logger.warning("SMB //%s/%s: listing of %r timed out after %ds - not treated as unreachable, "
-                               "so this is not reported as unreachable", self.host, self.share, base,
-                               _SMB_LS_INDEX_TIMEOUT)
+                logger.warning("SMB //%s/%s: listing of %r timed out after %ds - not treated as unreachable",
+                               self.host, self.share, base, _SMB_LS_INDEX_TIMEOUT)
                 return {}, tr("Directory listing timed out after {s} s", s=_SMB_LS_INDEX_TIMEOUT)
             return None, stderr
         if proc.returncode != 0 and _is_unreachable(stderr):
@@ -360,7 +359,7 @@ class _SmbClient:
             problem = (stderr.strip() or _smb_output_problem(stdout, stderr) or f"exit {proc.returncode}")
         else:
             problem = _smb_output_problem(stdout, stderr)
-        index: dict = {}
+        index: dict[str, tuple[int, int]] = {}
         cur_dir = base
         for raw_line in stdout.splitlines():
             line = _smb_ls_body(raw_line)
@@ -379,14 +378,14 @@ class _SmbClient:
                 index[key] = (-1 if "D" in flags else int(size_s), _parse_smb_mtime(ts_s))
         return index, problem
 
-    def stat_path(self, rpath: str) -> "tuple[str, int, int]":
+    def stat_path(self, rpath: str, cancel: "threading.Event | None" = None) -> "tuple[str, int, int]":
         rpath = rpath.replace("\\", "/").strip("/")
         if not rpath:
             return "dir", -1, -1
         parent = os.path.dirname(rpath)
         name = os.path.basename(rpath)
         cmd = f'cd "/{_q(parent)}"\nls\n' if parent else "ls\n"
-        proc, stdout, stderr = self._run_with_creds(cmd, _SMB_TIMEOUT)
+        proc, stdout, stderr = self._run_with_creds(cmd, _SMB_TIMEOUT, cancel=cancel)
         if proc is None:
             return "unreachable", -1, -1
         if proc.returncode != 0:
@@ -427,7 +426,6 @@ class _SmbClient:
 
 
 class _SmbScanner:
-    _CACHE_MAX = 1000
 
     def __init__(self, user: str, pw: "_SecurePw | None", guest: bool, cancel: threading.Event, progress_cb=None) -> None:
         self._user        = user
@@ -435,9 +433,6 @@ class _SmbScanner:
         self._guest       = guest
         self._cancel      = cancel
         self._progress_cb = progress_cb
-        self._ls_cache:   dict = {}
-        self._stat_cache: dict = {}
-        self._cache_lock  = threading.Lock()
         self._result_lock = threading.Lock()
         self._counter     = 0
         self._counter_lock = threading.Lock()
@@ -477,12 +472,11 @@ class _SmbScanner:
                 if src in excludes:
                     continue
                 if not os.path.exists(src):
-                    with self._result_lock:
-                        errors.append((src, tr("Path does not exist — skipping"), title))
+                    errors.append((src, tr("Path does not exist — skipping"), title))
                     self._report(1)
                     continue
                 if os.path.isfile(src):
-                    tasks.append(partial(self._do_put_file, src, host, share, rpath, title, expanded, excludes))
+                    tasks.append(partial(self._do_put_file, src, host, share, rpath, title, expanded))
                 else:
                     tasks.append(partial(self._do_put_dir, src, host, share, rpath, title, expanded, errors, dirs,
                                          excludes))
@@ -506,28 +500,6 @@ class _SmbScanner:
 
         return ([], [], []) if self._cancel.is_set() else (expanded, errors, dirs)
 
-    def _cached(self, cache: dict, host: str, share: str, rpath: str, load, cancelled):
-        ck = f"{host}:{share}:{rpath}"
-        with self._cache_lock:
-            if ck in cache:
-                return cache[ck]
-        if self._cancel.is_set():
-            return cancelled
-        result = load(self._client(host, share), rpath)
-        with self._cache_lock:
-            if ck in cache:
-                return cache[ck]
-            if len(cache) >= self._CACHE_MAX:
-                del cache[next(iter(cache))]
-            cache[ck] = result
-        return result
-
-    def _cached_index(self, host: str, share: str, rpath: str) -> "tuple[dict[str, tuple[int, int]] | None, str]":
-        return self._cached(self._ls_cache, host, share, rpath, _SmbClient.ls_index_ex, (None, ""))
-
-    def _cached_stat(self, host: str, share: str, rpath: str) -> "tuple[str, int, int]":
-        return self._cached(self._stat_cache, host, share, rpath, _SmbClient.stat_path, ("unreachable", -1, -1))
-
     def _do_get(self, host, share, rpath, dst, title, expanded, errors, excludes: frozenset = frozenset()) -> None:
         if self._cancel.is_set():
             return
@@ -536,7 +508,7 @@ class _SmbScanner:
         lexp: list = []
         lerr: list = []
 
-        kind, size, mtime = self._cached_stat(host, share, rpath)
+        kind, size, mtime = self._client(host, share).stat_path(rpath, self._cancel)
 
         if kind == "unreachable":
             lerr.append((src_url, "NT_STATUS_HOST_UNREACHABLE", title))
@@ -547,7 +519,7 @@ class _SmbScanner:
                 lexp.append(_SmbJob(src_url=src_url, dst_path=dst, kind="smb_get", host=host, share=share,
                                     remote_path=rpath, remote_size=size, remote_mtime=mtime, title=title))
         else:
-            idx, ls_problem = self._cached_index(host, share, rpath)
+            idx, ls_problem = self._client(host, share).ls_index_ex(rpath, self._cancel)
             if idx is None:
                 lerr.append((src_url, "NT_STATUS_HOST_UNREACHABLE", title))
             else:
@@ -585,9 +557,8 @@ class _SmbScanner:
             errors.extend(lerr)
         self._report(len(lexp) + len(lerr))
 
-    def _do_put_file(self, src: str, host: str, share: str, rpath: str, title: str, expanded: list,
-                      excludes: frozenset = frozenset()) -> None:
-        if _should_skip(os.path.basename(src)) or src in excludes:
+    def _do_put_file(self, src: str, host: str, share: str, rpath: str, title: str, expanded: list) -> None:
+        if _should_skip(os.path.basename(src)):
             return
         rp = f"{rpath}/{os.path.basename(src)}".lstrip("/")
         try:
@@ -762,21 +733,22 @@ class _ShareProcessor:
         batches = [jobs[i: i + _SMB_CHUNK] for i in range(0, len(jobs), _SMB_CHUNK)]
 
         def run_batch(batch: list) -> None:
-            if self._cancel.is_set() or self._unreachable.is_set():
-                self._fail_batch(batch, is_get=is_get)
+            if self._cancel.is_set():
                 return
             ok_c, er_c = self._transfer(batch, is_get=is_get)
             self._record(ok_c, [], er_c)
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(4, len(batches))) as pool:
             futs = [pool.submit(run_batch, b) for b in batches if not self._cancel.is_set()]
-            _run_futures(futs, self._cancel, "smb get batch" if is_get else "smb put batch")
+            tag = "smb get batch" if is_get else "smb put batch"
+            for exc in _run_futures(futs, self._cancel, tag):
+                self._flusher.push(er=[(f"//{self.host}/{self.share}", str(exc), 0)], force=True)
 
     def _split_unsafe(self, jobs: list, *, is_get: bool) -> "tuple[list, list]":
         safe: list = []
         errors: list = []
         for j in jobs:
-            if '"' in j.remote_path or (not is_get and '"' in j.src_url):
+            if '"' in j.remote_path or '"' in (j.dst_path if is_get else j.src_url):
                 url = f"smb://{j.host}/{j.share}/{j.remote_path}" if is_get else j.src_url
                 self._url_title[url] = (j.title, j.remote_size if is_get else max(j.local_size, 0))
                 errors.append((url, tr('Skipped: filename contains a double quote (") which smbclient cannot safely escape')))
@@ -872,13 +844,15 @@ class _ShareProcessor:
             needed.add(rdir.split("/")[0])
         for d in dirs or ():
             needed.add(d.remote_path.split("/")[0])
+        if "" in needed:
+            needed = {""}
         merged: dict = {}
         for top in needed:
             key = f"{self.host}:{self.share}:{top}"
             with self._ri_lock:
-                cached = self._ri_cache.get(key, _CACHE_MISS)
-            if cached is _CACHE_MISS:
-                cached, problem = self._client.ls_index_ex(top)
+                cached = self._ri_cache.get(key)
+            if cached is None:
+                cached, problem = self._client.ls_index_ex(top, self._cancel)
                 if cached is not None and problem:
                     log = logger.debug if _SMB_TOP_MISSING_RE.match(problem) else logger.warning
                     log("SMB remote index //%s/%s (top=%r) incomplete: %s", self.host, self.share, top, problem)
@@ -886,14 +860,7 @@ class _ShareProcessor:
                     logger.warning("SMB remote index unreachable //%s/%s (top=%r)", self.host, self.share, top)
                     return None
                 with self._ri_lock:
-                    existing = self._ri_cache.get(key, _CACHE_MISS)
-                    if existing is _CACHE_MISS:
-                        self._ri_cache[key] = cached
-                    else:
-                        cached = existing
-            if not isinstance(cached, dict):
-                logger.error("SMB remote index: unexpected cache value type %s for key %s", type(cached), key)
-                return None
+                    cached = self._ri_cache.setdefault(key, cached)
             merged.update(cached)
         return merged
 
@@ -1059,8 +1026,3 @@ class _ShareProcessor:
 
         self._flusher.push(ok=ok_w, sk=sk_w, er=er_w)
         self._tracker.batch_update(batch_counts)
-
-    def _fail_batch(self, remaining: list, *, is_get: bool) -> None:
-        er_c = [(self._job_src(j, is_get), "NT_STATUS_HOST_UNREACHABLE") for j in remaining]
-        if er_c:
-            self._record([], [], er_c)

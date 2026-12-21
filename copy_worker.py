@@ -17,6 +17,7 @@ from PyQt6.QtCore import QThread, pyqtSignal
 
 from advanced_copy import (
     AdvancedOptionsResult, DeleteError, VersionPlan, apply_advanced_options, finalize_version,
+    abs_excludes, norm_path,
 )
 from drive_utils import is_smb, is_ssh, build_rsync_cmd, get_mounts, unmounted_drive_for_path
 from copy_progress import (
@@ -419,7 +420,7 @@ def _link_previous(src: str, dst: str, tmp: str, src_st: "os.stat_result", dst_p
         return False
     try:
         prev_st = os.lstat(prev)
-        if not _content_matches(src, prev, src_st, prev_st) or _meta_diff(src_st, prev_st):
+        if not _content_matches(src, prev, src_st, prev_st) or _meta_pending(prev, src_st, prev_st):
             return False
         if not dst_present:
             try:
@@ -473,7 +474,7 @@ def _copy_file(src, dst, cancel, cached_st=None):
         try:
             if cancel.is_set():
                 return "skip", tr("Cancelled"), 0
-            if cached_st is not None and _attempt == 0:
+            if _attempt == 0:
                 st = cached_st
             else:
                 try:
@@ -835,12 +836,11 @@ class CopyWorker(QThread):
         r"^\s*([\d,.\u202f\u00a0 ]+?)\s+(\d+)%\s+([\d.,]+\w+/s)\s+([\d:]+)"
     )
 
-    def __init__(self, tasks, *, prepare: bool = False, is_restore: bool = False,
-                 interactive: bool = True) -> None:
+    def __init__(self, tasks, *, is_restore: bool = False, interactive: bool = True) -> None:
         super().__init__()
         self.meter = ProgressMeter()
         self._cancel = threading.Event()
-        self._prepare_raw: list | None = list(tasks) if prepare else None
+        self._raw_tasks: list = list(tasks)
         self._is_restore = is_restore
         self._interactive = interactive
         self._hooks: dict[str, tuple[list, list]] = {}
@@ -849,28 +849,17 @@ class CopyWorker(QThread):
         self._pre_fired_titles: set[str] = set()
         self._post_fired_titles: set[str] = set()
         self._started_titles: set[str] = set()
-        self._pre_hooks_done = False
         self._version_plans: list[VersionPlan] = []
-        self._hook_failures: list[str] = []
         self._finish_args: tuple[int, int, int, int, bool] | None = None
-        self._sync_failed = False
-        self._mounts_guarded = False
-        if not prepare:
-            self._configure(tasks)
+        self._incomplete = False
 
     def _emit_finished(self, copied: int, skipped: int, errors: int, deleted: int, cancelled: bool) -> None:
         if self._finish_args is None:
             self._finish_args = (copied, skipped, errors, deleted, cancelled)
 
-    def _configure(self, tasks, *, with_hooks: bool = True) -> None:
-        if with_hooks:
-            self._hooks = self._extract_hooks(tasks)
+    def _configure(self, tasks) -> None:
         self._mirror_pairs = self._extract_mirror_pairs(tasks)
-        self.tasks = self._normalize_tasks(tasks)
-
-    @staticmethod
-    def _norm_path(path: str) -> str:
-        return path if (is_smb(path) or is_ssh(path)) else os.path.abspath(os.path.expanduser(path))
+        self.tasks = self._normalize_tasks(tasks, [(p.path, p.base) for p in self._version_plans])
 
     @classmethod
     def _iter_pairs(cls, task):
@@ -882,7 +871,7 @@ class CopyWorker(QThread):
         for s, d in zip(srcs, dsts, strict=True):
             if s and d:
                 s_str, d_str = str(s), str(d)
-                yield s_str, d_str, cls._norm_path(s_str), cls._norm_path(d_str)
+                yield s_str, d_str, norm_path(s_str), norm_path(d_str)
 
     @classmethod
     def _extract_mirror_pairs(cls, tasks) -> set[tuple[str, str]]:
@@ -927,24 +916,18 @@ class CopyWorker(QThread):
         return frozenset({dst, os.path.join(src, rel)})
 
     @classmethod
-    def _normalize_tasks(cls, tasks) -> list[tuple[str, str, str, frozenset]]:
+    def _normalize_tasks(cls, tasks, versions: list[tuple[str, str]]) -> list[tuple[str, str, str, frozenset]]:
         result = []
         for t in tasks:
             if not isinstance(t, (list, tuple)) or len(t) < 2:
                 continue
             title = str(t[2]) if len(t) > 2 else ""
             raw_excl = t[3] if len(t) > 3 else {}
-            for _s_str, _d_str, s_norm, d_norm in cls._iter_pairs(t):
-                if isinstance(raw_excl, (set, frozenset)):
-                    exc_set: frozenset = frozenset(raw_excl)
-                elif isinstance(raw_excl, dict):
-                    names: list = raw_excl.get(s_norm) or raw_excl.get(_s_str) or []
-                    exc_set = frozenset(os.path.join(s_norm, n) for n in names)
-                else:
-                    exc_set = frozenset()
-                guard = cls._dst_inside_src_guard(s_norm, d_norm)
-                if guard:
-                    exc_set = frozenset(exc_set | guard)
+            for s_str, _d_str, s_norm, d_norm in cls._iter_pairs(t):
+                exc_set = abs_excludes(raw_excl, s_norm, s_str)
+                guard_root = next((base for path, base in versions
+                                   if d_norm == path or d_norm.startswith(path + os.sep)), d_norm)
+                exc_set |= cls._dst_inside_src_guard(s_norm, guard_root)
                 result.append((s_norm, d_norm, title, exc_set))
         return result
 
@@ -1001,24 +984,24 @@ class CopyWorker(QThread):
                 logger.error("Hook error [%s]: %s", entry_title, err)
         return ok or not abort
 
-    def _run_pre_hooks(self, tasks: list) -> set[str]:
-        skip_titles: set[str] = set()
+    def _run_pre_hooks(self, tasks: list) -> list[str]:
+        failed: list[str] = []
         seen: set[str] = set()
         for task in tasks:
             if self._cancel.is_set():
                 break
-            _t = str(task[2]) if len(task) > 2 else ""
-            if _t and _t not in seen:
-                seen.add(_t)
-                _pre, _ = self._hooks.get(_t, ([], []))
-                if _pre:
-                    self.meter.set_step(STEP_HOOKS)
-                    self._pre_fired_titles.add(_t)
-                    if not self._fire_hooks(_t, "pre", _pre, abort=True, cancel=self._cancel):
-                        skip_titles.add(_t)
-                        if not self._cancel.is_set():
-                            self._hook_failures.append(_t)
-        return skip_titles
+            title = str(task[2]) if len(task) > 2 else ""
+            if not title or title in seen:
+                continue
+            seen.add(title)
+            pre, _ = self._hooks.get(title, ([], []))
+            if not pre:
+                continue
+            self.meter.set_step(STEP_HOOKS)
+            self._pre_fired_titles.add(title)
+            if not self._fire_hooks(title, "pre", pre, abort=True, cancel=self._cancel):
+                failed.append(title)
+        return failed
 
     def _run_post_hooks(self, tasks: list) -> None:
         seen: set[str] = set()
@@ -1048,7 +1031,7 @@ class CopyWorker(QThread):
         inhibitor.acquire("Backup in progress")
         failure: Exception | None = None
         try:
-            if self._prepare_raw is not None and not self._prepare():
+            if not self._prepare():
                 return
             self._run_impl()
         except Exception as exc:
@@ -1085,23 +1068,24 @@ class CopyWorker(QThread):
         finally:
             self.meter.set_step(previous)
 
+    def _fail_prepare(self, what: str, exc: Exception) -> bool:
+        logger.error("%s failed: %s", what, exc, exc_info=True)
+        self.prepared.emit([], [DeleteError(path=tr("Preparing…"), title="", reason=str(exc))])
+        self._emit_finished(0, 0, 0, 0, False)
+        return False
+
     def _prepare(self) -> bool:
-        raw, self._prepare_raw = self._prepare_raw or [], None
+        raw, self._raw_tasks = self._raw_tasks, []
         self.meter.set_step(STEP_PREPARE)
         try:
             self._hooks = self._extract_hooks(raw)
-            skip_titles = self._run_pre_hooks(raw) if not self._cancel.is_set() else set()
-            self._pre_hooks_done = True
+            failed_titles = self._run_pre_hooks(raw)
             self.meter.set_step(STEP_PREPARE)
-            if skip_titles:
-                raw = [t for t in raw if (str(t[2]) if len(t) > 2 else "") not in skip_titles]
+            if failed_titles:
+                raw = [t for t in raw if (str(t[2]) if len(t) > 2 else "") not in failed_titles]
             raw, guard_errors = self._guard_unmounted(raw)
-            self._mounts_guarded = True
         except Exception as exc:
-            logger.error("Pre-hooks failed: %s", exc, exc_info=True)
-            self.prepared.emit([], [DeleteError(path=tr("Preparing…"), title="", reason=str(exc))])
-            self._emit_finished(0, 0, 0, 0, False)
-            return False
+            return self._fail_prepare("Pre-hooks", exc)
         if self._cancel.is_set():
             self._emit_finished(0, 0, 0, 0, True)
             return False
@@ -1114,31 +1098,31 @@ class CopyWorker(QThread):
                 progress=self.meter.set_step,
             )
         except Exception as exc:
-            logger.error("Advanced options failed: %s", exc, exc_info=True)
-            self.prepared.emit([], [DeleteError(path=tr("Preparing…"), title="", reason=str(exc))])
-            self._emit_finished(0, 0, 0, 0, False)
-            return False
+            return self._fail_prepare("Advanced options", exc)
         self._version_plans = list(result.version_plans)
         set_link_dests(result.link_dests)
         if self._version_plans:
             self.meter.reserve_tail()
-        hook_errors = [DeleteError(path=t, title=t, reason=tr("Pre-hook failed — entry skipped"))
-                       for t in self._hook_failures]
-        hook_errors += [DeleteError(path=p, title=t, reason=m) for p, m, t in guard_errors]
-        self._hook_failures.clear()
-        self.prepared.emit(result.deleted, hook_errors + list(result.errors))
+        errors = [DeleteError(path=t, title=t, reason=tr("Pre-hook failed — entry skipped"))
+                  for t in failed_titles]
+        errors += [DeleteError(path=p, title=t, reason=m) for p, m, t in guard_errors]
+        self.prepared.emit(result.deleted, errors + list(result.errors))
         if self._cancel.is_set():
-            self._finalize_versions(None, None)
             self._emit_finished(0, 0, 0, 0, True)
             return False
-        self._configure(result.tasks, with_hooks=False)
+        self._configure(result.tasks)
         return True
+
+    def _report_crashes(self, futs: list, tag: str, flusher: "_Flusher") -> None:
+        for exc in _run_futures(futs, self._cancel, tag):
+            self._incomplete = True
+            flusher.push(er=[(tag, str(exc), 0)], force=True)
 
     def _finalize_versions(self, flusher: "_Flusher | None", tracker: "_EntryTracker | None") -> None:
         plans, self._version_plans = self._version_plans, []
         if not plans:
             return
-        aborted = self._cancel.is_set() or self._sync_failed
+        aborted = self._cancel.is_set() or self._incomplete
         removed: list = []
         for plan in plans:
             if aborted or tracker is None:
@@ -1161,7 +1145,7 @@ class CopyWorker(QThread):
         self.meter.set_step(STEP_SYNC)
         for path, err in sync_destinations(dests):
             logger.error("syncfs %s: %s", path, err)
-            self._sync_failed = True
+            self._incomplete = True
             flusher.push(er=[(path, tr("Could not flush data to the destination device: {err}", err=err), 0)],
                          force=True)
 
@@ -1193,24 +1177,8 @@ class CopyWorker(QThread):
                 self.space_warnings.emit(space_warnings)
 
             all_tasks = local_tasks + ssh_tasks + smb_tasks
-            skip_titles = (self._run_pre_hooks(all_tasks)
-                           if not self._pre_hooks_done and not self._cancel.is_set() else set())
-            if skip_titles:
-                local_tasks = [x for x in local_tasks if x[2] not in skip_titles]
-                ssh_tasks   = [x for x in ssh_tasks   if x[2] not in skip_titles]
-                smb_tasks   = [x for x in smb_tasks   if x[2] not in skip_titles]
-                all_tasks   = local_tasks + ssh_tasks + smb_tasks
-
             self._started_titles = {t for _s, _d, t, _x in all_tasks if t}
-
             meter.set_step(STEP_SCAN)
-
-            if self._hook_failures:
-                failed = list(self._hook_failures)
-                meter.plan("hooks", len(failed), len(failed) * COST_FILE)
-                for failed_title in failed:
-                    flusher.push(er=[(failed_title, tr("Pre-hook failed — entry skipped"), 0)], force=True)
-            self._hook_failures.clear()
 
             if not all_tasks:
                 meter.finish_scan()
@@ -1296,7 +1264,7 @@ class CopyWorker(QThread):
 
             with concurrent.futures.ThreadPoolExecutor(max_workers=len(pipelines)) as pool:
                 futs = [pool.submit(fn) for fn in pipelines]
-                _run_futures(futs, self._cancel, "backend pipeline")
+                self._report_crashes(futs, "backend pipeline", flusher)
 
             if not scan_emitted[0] and not self._cancel.is_set():
                 _rescale()
@@ -1314,8 +1282,9 @@ class CopyWorker(QThread):
             self._emit_finished(*flusher.counts(), self._cancel.is_set())
         except Exception as exc:
             logger.error("CopyWorker critical: %s", exc, exc_info=True)
+            self._incomplete = True
             try:
-                flusher.flush()
+                flusher.push(er=[("CopyWorker", str(exc), 0)], force=True)
                 tracker.emit_final()
                 self._finalize_versions(flusher, tracker)
                 self._sync_local_destinations(flusher)
@@ -1369,7 +1338,7 @@ class CopyWorker(QThread):
 
     def _copy_one_ssh_task(
             self,
-            src: str, dst: str, title: str, extra: tuple,
+            src: str, dst: str, title: str, excl: frozenset,
             flusher: "_Flusher",
             tracker: "_EntryTracker",
     ) -> None:
@@ -1388,8 +1357,7 @@ class CopyWorker(QThread):
             return
 
         rsync_src = _rsync_src_arg(src, self._cancel)
-        excludes_raw = list(extra[0]) if extra and extra[0] else None
-        excludes = _rsync_excludes(rsync_src, excludes_raw)
+        excludes = _rsync_excludes(rsync_src, list(excl))
         mirror = (src, dst) in self._mirror_pairs
 
         if mirror:
@@ -1421,14 +1389,7 @@ class CopyWorker(QThread):
             _track(0, 0, 1)
             return
 
-        if proc.stdout is None:
-            logger.error("rsync stdout is None for '%s'", src)
-            proc.kill()
-            proc.wait()
-            flusher.push(er=[(src, tr("rsync stdout unavailable"), 0)], work=COST_REMOTE_TASK)
-            _track(0, 0, 1)
-            return
-
+        assert proc.stdout is not None
         last_pct = 0
         credit = 0
         deleted_this_task: list = []
@@ -1502,9 +1463,12 @@ class CopyWorker(QThread):
     def _mirror_guard(self, src: str, rsync_src: str) -> "str | None":
         empty_msg = tr("Source directory is empty — mirror deletion skipped to protect the destination")
         if is_ssh(src):
-            if rsync_src.endswith("/") and _ssh_dir_is_empty(rsync_src, self._cancel):
-                return empty_msg
-            return None
+            if not rsync_src.endswith("/"):
+                return None
+            empty = _ssh_dir_is_empty(rsync_src, self._cancel)
+            if empty is None:
+                return tr("Mirror delete skipped: the remote deletions could not be previewed")
+            return empty_msg if empty else None
         try:
             if os.path.isdir(src):
                 with os.scandir(src) as it:
@@ -1520,30 +1484,16 @@ class CopyWorker(QThread):
             flusher: "_Flusher",
             tracker: "_EntryTracker",
     ) -> None:
-        if not tasks:
-            return
-        if len(tasks) == 1:
-            src, dst, title, *extra = tasks[0]
-            self._copy_one_ssh_task(src, dst, title, tuple(extra), flusher, tracker)
-            return
-
-        workers = min(_SMB_WORKERS, len(tasks))
-        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
-            futs = [
-                pool.submit(self._copy_one_ssh_task, src, dst, title, tuple(extra), flusher, tracker)
-                for src, dst, title, *extra in tasks
-            ]
-            _run_futures(futs, self._cancel, "rsync task")
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(_SMB_WORKERS, len(tasks))) as pool:
+            futs = [pool.submit(self._copy_one_ssh_task, src, dst, title, excl, flusher, tracker)
+                    for src, dst, title, excl in tasks]
+            self._report_crashes(futs, "rsync task", flusher)
 
     def _scan_copy_local_pipelined(self, tasks: list, flusher: "_Flusher", tracker: "_EntryTracker", *,
-                                    on_plan_change: "Callable[[int, int, int], None] | None" = None,
-                                    on_scan_done: "Callable[[], None] | None" = None) -> None:
+                                    on_plan_change: "Callable[[int, int, int], None]",
+                                    on_scan_done: "Callable[[], None]") -> None:
         cancel = self._cancel
         meter = self.meter
-        if not tasks:
-            if on_scan_done is not None:
-                on_scan_done()
-            return
 
         up_to_date = tr("Up to date")
         filtered_reason = tr("Filtered: lock/cache/temporary file")
@@ -1576,16 +1526,7 @@ class CopyWorker(QThread):
 
         missing_entries: list = []
         missing_counts: dict = {}
-        guard_errors: list[tuple[str, str, str]] = []
-        mounts = None if self._mounts_guarded else get_mounts(max_age=0.0)
-        for src, dst, title, *rest in tasks:
-            excludes = rest[0] if rest else frozenset()
-            drive = unmounted_drive_for_path(dst, mounts) if mounts is not None else None
-            if drive:
-                guard_errors.append((dst, tr("Destination drive '{drive}' is not mounted — entry skipped",
-                                             drive=drive), title))
-                missing[0] += 1
-                continue
+        for src, dst, title, excludes in tasks:
             if not os.path.exists(src):
                 missing_entries.append((src, _not_found_reason(title), 0))
                 if title:
@@ -1594,13 +1535,10 @@ class CopyWorker(QThread):
             else:
                 _eq((src, dst, title, excludes, None))
 
-        if missing[0] and on_plan_change is not None:
-            on_plan_change(missing[0], missing[0] * COST_FILE, 0)
         if missing_entries:
+            on_plan_change(missing[0], missing[0] * COST_FILE, 0)
             flusher.push(sk=missing_entries)
             tracker.batch_update(missing_counts)
-        if guard_errors:
-            _push_errors(flusher, tracker, guard_errors)
 
         with pend_lock:
             if pending[0] == 0:
@@ -1662,6 +1600,8 @@ class CopyWorker(QThread):
                             _eq((path, dst_path, _title, _excl, entry_stat))
                         elif (entry_stat is not None and entry_stat is not True
                               and _is_up_to_date_local(dst_path, entry_stat, src=path)):
+                            if entry_stat.st_nlink > 1:
+                                _hardlink_register((entry_stat.st_dev, entry_stat.st_ino), dst_path)
                             size = entry_stat.st_size
                             sbuf.record_skip(path, size, _title, up_to_date)
                             local_n += 1
@@ -1705,7 +1645,10 @@ class CopyWorker(QThread):
                     local_work += cost
                     local_size += size
                 except FileNotFoundError:
-                    pass
+                    logger.warning("scan %s: vanished during backup", _src)
+                    sbuf.record_skip(_src, 0, _title, tr("Source file vanished during backup"))
+                    local_n += 1
+                    local_work += COST_SKIP
                 except PermissionError:
                     logger.warning("scan %s: permission denied", _src)
                     _push_errors(flusher, tracker, [(_src, tr("Permission denied — directory not readable"), _title)])
@@ -1742,8 +1685,7 @@ class CopyWorker(QThread):
                                 copy_params[0] = lb_new
                                 copy_params[1] = spb_new
                             flusher.set_flush_thresh(ft_new)
-                            if on_plan_change is not None:
-                                on_plan_change(cur_files, emit_work + missing[0] * COST_FILE, emit_size)
+                            on_plan_change(cur_files, emit_work + missing[0] * COST_FILE, emit_size)
                     finally:
                         _dq()
 
@@ -1822,19 +1764,17 @@ class CopyWorker(QThread):
             try:
                 with concurrent.futures.ThreadPoolExecutor(max_workers=scan_n) as sp:
                     futs = [sp.submit(_scan_worker) for _ in range(scan_n)]
-                    _run_futures(futs, cancel, "scan worker")
+                    self._report_crashes(futs, "scan worker", flusher)
                 total_files = found[0] + missing[0]
                 lb, ft, spb = _scale_params(total_files)
                 with copy_params_lock:
                     copy_params[0] = lb
                     copy_params[1] = spb
                 flusher.set_flush_thresh(ft)
-                if on_plan_change is not None:
-                    on_plan_change(total_files, found[1] + missing[0] * COST_FILE, found[2])
+                on_plan_change(total_files, found[1] + missing[0] * COST_FILE, found[2])
             finally:
                 scan_done.set()
-                if on_scan_done is not None:
-                    on_scan_done()
+                on_scan_done()
 
         io_paths = [p for t in tasks for p in (t[0], t[1])]
         n_copy = _copy_workers_for(io_paths)
@@ -1842,7 +1782,7 @@ class CopyWorker(QThread):
         pool = concurrent.futures.ThreadPoolExecutor(max_workers=1 + n_copy)
         try:
             all_futs = [pool.submit(_run_scan)] + [pool.submit(_copy_worker) for _ in range(n_copy)]
-            _run_futures(all_futs, cancel, "pipeline worker")
+            self._report_crashes(all_futs, "pipeline worker", flusher)
         finally:
             pool.shutdown(wait=True)
             _apply_dir_attrs(dir_attrs)
@@ -1975,4 +1915,4 @@ class CopyWorker(QThread):
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(_SMB_WORKERS, len(share_groups))) as pool:
             futs = [pool.submit(run_share, h, sh) for h, sh in share_groups if not cancel.is_set()]
-            _run_futures(futs, cancel, "SMB share thread")
+            self._report_crashes(futs, "SMB share thread", flusher)

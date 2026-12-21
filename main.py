@@ -337,7 +337,7 @@ class MainWindow(_StandardKeysMixin, QMainWindow):
             return
         label = header or tr("All groups")
         CopyDialog(None, tasks, f"{tr('Quick Backup')} — {label}",
-                   op_kind="backup", advanced=True).exec()
+                   op_kind="backup").exec()
         self._refresh_status_panel()
 
     def _on_tray_activated(self, r: QSystemTrayIcon.ActivationReason) -> None:
@@ -585,7 +585,7 @@ def main():
             from drive_utils import mount_drives_unattended, task_paths
             mount_drives_unattended(task_paths(tasks))
             dlg = CopyDialog(None, tasks, tr("Backup (scheduled)"), op_kind="backup",
-                             headless=True, advanced=True)
+                             headless=True)
             dlg.exec()
             if _TERMINATED.is_set():
                 exit_code = 143

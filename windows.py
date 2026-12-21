@@ -323,7 +323,7 @@ class _CopyMixin(_BaseCheckboxWindow):
 
         dlg_copy = CopyDialog(self, selected, self._op_label,
                               op_kind="restore" if self._is_restore else "backup",
-                              advanced=True, is_restore=self._is_restore)
+                              is_restore=self._is_restore)
         dlg_copy.exec()
 
     def _add_action_buttons(self, grid: QGridLayout, row: int) -> None:

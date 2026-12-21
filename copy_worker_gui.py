@@ -1160,16 +1160,14 @@ class _LogWidget(QWidget):
         self._page = 0
         self._render()
         pairs = list(zip(self._items, self._items_lower, strict=True))
+        cap_pair = [pairs.pop()] if self._truncated else []
 
         def _bg_sort() -> None:
             _key = _LogWidget._natural_sort_key
             pairs.sort(key=lambda p: _key(p[0].split('\n', 1)[0]))
-            if pairs:
-                sorted_items_t, sorted_lower_t = zip(*pairs, strict=True)
-                sorted_items = list(sorted_items_t)
-                sorted_lower = list(sorted_lower_t)
-            else:
-                sorted_items, sorted_lower = [], []
+            ordered = pairs + cap_pair
+            sorted_items = [item for item, _ in ordered]
+            sorted_lower = [lower for _, lower in ordered]
             with contextlib.suppress(RuntimeError):
                 self._sorted_ready.emit(sorted_items, sorted_lower)
 
@@ -1190,7 +1188,7 @@ class _LogWidget(QWidget):
         else:
             self._filtered = ([i for i, il in zip(self._items, self._items_lower, strict=True) if needle in il]
                               if needle else (self._items if self._finalized else self._items[:]))
-            if len(self._search_cache) > _SEARCH_CACHE_MAX:
+            if len(self._search_cache) >= _SEARCH_CACHE_MAX:
                 self._search_cache.pop(next(iter(self._search_cache)))
             self._search_cache[needle] = self._filtered[:]
         self._page = 0
@@ -1205,12 +1203,12 @@ class CopyDialog(_StandardKeysMixin, QDialog):
     active_workers: ClassVar["set[CopyWorker]"] = set()
 
     def __init__(self, parent, tasks, operation: str, *,
-                 op_kind: "str | None" = None, headless: bool = False,
-                 advanced: bool = False, is_restore: bool = False) -> None:
+                 op_kind: "str | None" = None, headless: bool = False, is_restore: bool = False) -> None:
         super().__init__(parent)
         self.setWindowTitle(tr(operation))
         self._op_kind = op_kind
         self._headless = headless
+        self.worker: CopyWorker | None = None
 
         self._owns_lock = acquire_backup_lock()
         self._lock_denied = not self._owns_lock
@@ -1225,12 +1223,10 @@ class CopyDialog(_StandardKeysMixin, QDialog):
                 QTimer.singleShot(0, self.reject)
             else:
                 QTimer.singleShot(0, lambda: self._show_lock_denied(msg))
-            self.worker = None
             return
 
-        self.worker = None
         try:
-            self._setup(tasks, operation, advanced, is_restore)
+            self._setup(tasks, operation, is_restore)
         except BaseException:
             if self.worker is not None and self.worker.isRunning():
                 self.worker.cancel()
@@ -1243,7 +1239,7 @@ class CopyDialog(_StandardKeysMixin, QDialog):
         _notice(self, tr("Backup Already Running"), msg)
         self.reject()
 
-    def _setup(self, tasks, operation: str, advanced: bool, is_restore: bool) -> None:
+    def _setup(self, tasks, operation: str, is_restore: bool) -> None:
         self._t = current_theme()
         t       = self._t
 
@@ -1265,8 +1261,9 @@ class CopyDialog(_StandardKeysMixin, QDialog):
         _cached_font.cache_clear()
         self._operation = operation
         self._op_text = tr(operation)
-        self.worker     = CopyWorker(tasks, prepare=advanced, is_restore=is_restore, interactive=not self._headless)
-        CopyDialog.active_workers.add(self.worker)
+        worker          = CopyWorker(tasks, is_restore=is_restore, interactive=not self._headless)
+        self.worker = worker
+        CopyDialog.active_workers.add(worker)
         self.copied = self.skipped = self.errors = self.deleted = 0
         self._final_elapsed: int | None = None
         self._finished = False
@@ -1351,15 +1348,15 @@ class CopyDialog(_StandardKeysMixin, QDialog):
         self._tick = QTimer(self)
         self._tick.timeout.connect(self._update_ui_tick)
 
-        self.worker.batch_update.connect(self._on_batch)
-        self.worker.finished_work.connect(self._on_done)
-        self.worker.entry_status.connect(self._summary.on_entry_status)
-        self.worker.prepared.connect(self._on_prepared)
-        self.worker.confirm_delete.connect(self._on_confirm_delete)
-        self.worker.space_warnings.connect(self._on_space_warnings)
+        worker.batch_update.connect(self._on_batch)
+        worker.finished_work.connect(self._on_done)
+        worker.entry_status.connect(self._summary.on_entry_status)
+        worker.prepared.connect(self._on_prepared)
+        worker.confirm_delete.connect(self._on_confirm_delete)
+        worker.space_warnings.connect(self._on_space_warnings)
 
         self._render_progress()
-        self.worker.start()
+        worker.start()
         self._tick.start(_UI_TICK_MS)
 
     def _fit_tab_bar(self, win_w: int) -> None:
@@ -1658,19 +1655,15 @@ class CopyDialog(_StandardKeysMixin, QDialog):
     def _fmt_er(p, m) -> str: return f"{apply_replacements(p)} ❌ {m}"
 
     def _on_batch(self, ok, sk, er, de) -> None:
-        if self._headless:
-            for s, r, _sz in sk:
-                if _NF_MARK in r:
-                    _r, _, nf_title = r.partition(_NF_MARK)
-                    self._not_found_paths.append((apply_replacements(s), nf_title))
-            return
-        self._enqueue(self._pending_ok, self._w_copied, [(s, d) for s, d, _sz in ok])
         skipped_items = []
         for s, reason, _sz in sk:
             shown, mark, nf_title = reason.partition(_NF_MARK)
             if mark:
                 self._not_found_paths.append((apply_replacements(s), nf_title))
             skipped_items.append((s, shown))
+        if self._headless:
+            return
+        self._enqueue(self._pending_ok, self._w_copied, [(s, d) for s, d, _sz in ok])
         self._enqueue(self._pending_sk, self._w_skipped, skipped_items)
         self._enqueue(self._pending_de, self._w_deleted, [(p, r) for p, r, _sz in de])
         self._enqueue(self._pending_er, self._w_errors, [(s, m) for s, m, _sz in er])

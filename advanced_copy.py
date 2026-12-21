@@ -21,7 +21,7 @@ __all__ = [
     "make_versioned_path", "begin_version", "finalize_version", "latest_version_path",
     "resolve_restore_sources", "prune_old_versions", "find_extraneous_paths",
     "delete_paths", "apply_advanced_options", "restore_exclude_paths",
-    "previous_version_target",
+    "previous_version_target", "norm_path", "abs_excludes",
 ]
 
 
@@ -339,9 +339,9 @@ def resolve_restore_sources(src_list: list[str], excl: dict,
         logger.info("Versioned archive: restoring %r from %r",
                     apply_replacements(base), apply_replacements(chosen))
         new_src.append(chosen)
-        names = excl.get(_exclude_key(s_str)) or excl.get(s_str) or excl.get(base) or []
+        names = excl.get(norm_path(s_str)) or excl.get(s_str) or excl.get(base) or []
         if names:
-            new_excl[_exclude_key(chosen)] = list(names)
+            new_excl[norm_path(chosen)] = list(names)
     return new_src, new_excl
 
 
@@ -367,7 +367,7 @@ def prune_old_versions(dst_abs: str, keep: int, title: str = "",
         if _is_cancelled(cancel):
             break
         try:
-            sz = _rmtree_with_size(path, cancel, counter if progress is not None else None)
+            sz = _rmtree_with_size(path, cancel, counter)
             deleted.append(DeletedItem(path=path, title=title, reason=tr("Pruned old version"), size=sz))
         except _Cancelled:
             break
@@ -448,7 +448,7 @@ def delete_paths(paths: list[str], title: str = "", reason: str | None = None,
             except FileNotFoundError:
                 continue
             if _stat_mod.S_ISDIR(p_st.st_mode):
-                sz = _rmtree_with_size(p, cancel, counter if progress is not None else None)
+                sz = _rmtree_with_size(p, cancel, counter)
             else:
                 sz = 0 if _stat_mod.S_ISLNK(p_st.st_mode) else p_st.st_size
                 os.remove(p)
@@ -462,14 +462,14 @@ def delete_paths(paths: list[str], title: str = "", reason: str | None = None,
     return deleted, errors
 
 
-def _abs_excludes(excl, s_norm: str, s_str: str) -> frozenset:
+def abs_excludes(excl, s_norm: str, s_str: str) -> frozenset:
     if not isinstance(excl, dict):
         return frozenset()
     names = excl.get(s_norm) or excl.get(s_str) or []
     return frozenset(os.path.join(s_norm, n) for n in names)
 
 
-def _exclude_key(path: str) -> str:
+def norm_path(path: str) -> str:
     return path if (is_smb(path) or is_ssh(path)) else os.path.abspath(os.path.expanduser(path))
 
 
@@ -491,17 +491,17 @@ def restore_exclude_paths(entry: dict) -> dict:
         if not s or not d:
             continue
         s_str = str(s)
-        names = raw_excl.get(_exclude_key(s_str)) or raw_excl.get(s_str) or []
+        names = raw_excl.get(norm_path(s_str)) or raw_excl.get(s_str) or []
         if names:
-            remapped[_exclude_key(str(d))] = list(names)
+            remapped[norm_path(str(d))] = list(names)
     return remapped
 
 
 def _preview_ssh_mirror_delete(src: str, dst: str, excl,
                                cancel: "threading.Event | None" = None) -> "list[str] | None":
     rsync_src = _rsync_src_arg(src, cancel)
-    s_key = _exclude_key(src)
-    excludes_abs = _abs_excludes(excl, s_key, src)
+    s_key = norm_path(src)
+    excludes_abs = abs_excludes(excl, s_key, src)
     rsync_excludes = _rsync_excludes(rsync_src, list(excludes_abs) if excludes_abs else None)
     cmd = build_rsync_cmd(rsync_src, dst, delete=True, exclude=rsync_excludes, dry_run=True)
     res = _run_capture(cmd, _SSH_PREVIEW_TIMEOUT_S, cancel)
@@ -589,6 +589,47 @@ def _resolve_ssh_mirror_delete(ssh_pairs: list[tuple[str, str]], excl, title: st
     return False
 
 
+def _has_entries(path: str) -> bool:
+    try:
+        with os.scandir(path) as it:
+            return next(it, None) is not None
+    except OSError:
+        return False
+
+
+def _target_pairs(tasks: list[tuple], is_restore: bool) -> list[tuple[str, str, bool]]:
+    pairs: list[tuple[str, str, bool]] = []
+    for src_list, dst_list, _title, _excl, _pre, _post, details in tasks:
+        src_list = [src_list] if isinstance(src_list, str) else list(src_list)
+        dst_list = [dst_list] if isinstance(dst_list, str) else list(dst_list)
+        if len(src_list) != len(dst_list):
+            continue
+        versioned = bool((details or {}).get("versioned_archive")) and not is_restore
+        for s, d in zip(src_list, dst_list, strict=True):
+            src, dst = norm_path(str(s)), norm_path(str(d))
+            pairs.append((src, dst.rstrip("/"), versioned or not _is_local(src)))
+    return pairs
+
+
+def _owned_elsewhere(path: str, others: list[tuple[str, str, bool]]) -> bool:
+    for src, dst, keep_all in others:
+        if path == dst or dst.startswith(path + os.sep):
+            return True
+        if not path.startswith(dst + os.sep):
+            continue
+        if keep_all or not _has_entries(src):
+            return True
+        if os.path.lexists(os.path.join(src, os.path.relpath(path, dst))):
+            return True
+    return False
+
+
+def _overlaps_other(dst: str, own: tuple[str, str], pairs: list[tuple[str, str, bool]]) -> bool:
+    mine = dst.rstrip("/")
+    return any((src, other) != own and (f"{other}/".startswith(f"{mine}/") or f"{mine}/".startswith(f"{other}/"))
+               for src, other, _keep in pairs)
+
+
 def apply_advanced_options(tasks: list[tuple], *, confirm: "ConfirmFn | None" = None,
                            is_restore: bool = False,
                            cancel: "threading.Event | None" = None,
@@ -598,6 +639,7 @@ def apply_advanced_options(tasks: list[tuple], *, confirm: "ConfirmFn | None" = 
     all_errors: list[DeleteError] = []
     version_plans: list[VersionPlan] = []
     link_dests: dict[str, str] = {}
+    pairs = _target_pairs(tasks, is_restore)
 
     for src_list, dst_list, title, excl, pre_hooks, post_hooks, details in tasks:
         if _is_cancelled(cancel):
@@ -605,6 +647,12 @@ def apply_advanced_options(tasks: list[tuple], *, confirm: "ConfirmFn | None" = 
         details = details or {}
         src_list = [src_list] if isinstance(src_list, str) else list(src_list)
         dst_list = [dst_list] if isinstance(dst_list, str) else list(dst_list)
+        if len(src_list) != len(dst_list):
+            logger.warning("apply_advanced_options [%s]: %d source(s) vs %d destination(s) — entry skipped",
+                           title, len(src_list), len(dst_list))
+            all_errors.append(DeleteError(path=title, title=title,
+                                          reason=tr("Source and destination count differ — entry skipped")))
+            continue
         versioned = bool(details.get("versioned_archive")) and not is_restore
         mirror = bool(details.get("mirror_delete")) and not versioned and not is_restore
         if is_restore and details.get("versioned_archive"):
@@ -626,15 +674,7 @@ def apply_advanced_options(tasks: list[tuple], *, confirm: "ConfirmFn | None" = 
         mirror_remote = False
         ssh_mirror_pairs: list[tuple[str, str]] = []
 
-        if len(src_list) != len(dst_list):
-            logger.warning(
-                "apply_advanced_options [%s]: source/destination count mismatch "
-                "(%d source(s) vs %d destination(s)) — only the first %d pair(s) "
-                "will be considered for advanced options; the copy step will skip "
-                "this entry entirely",
-                title, len(src_list), len(dst_list), min(len(src_list), len(dst_list)))
-
-        for i, (s, d) in enumerate(zip(src_list, dst_list, strict=False)):
+        for i, (s, d) in enumerate(zip(src_list, dst_list, strict=True)):
             if _is_cancelled(cancel):
                 break
             s_str, d_str = str(s), str(d)
@@ -684,19 +724,22 @@ def apply_advanced_options(tasks: list[tuple], *, confirm: "ConfirmFn | None" = 
                             "Mirror delete [%s]: source %r missing — skipping cleanup for safety",
                             title, apply_replacements(s_abs))
                     continue
-                try:
-                    with os.scandir(s_abs) as _probe:
-                        source_empty = next(_probe, None) is None
-                except OSError as exc:
-                    logger.warning("Mirror delete [%s]: source %r unreadable (%s) — skipping cleanup for safety",
-                                   title, apply_replacements(s_abs), exc)
-                    continue
-                if source_empty:
-                    logger.warning("Mirror delete [%s]: source %r is empty (unmounted drive?) — "
+                if not _has_entries(s_abs):
+                    logger.warning("Mirror delete [%s]: source %r is empty or unreadable (unmounted drive?) — "
                                    "skipping cleanup for safety", title, apply_replacements(s_abs))
                     continue
-                excludes = _abs_excludes(excl, s_abs, s_str)
-                extraneous = find_extraneous_paths(s_abs, d_abs, excludes, cancel, progress)
+                real_src, real_dst = os.path.realpath(s_abs), os.path.realpath(d_abs)
+                if os.path.commonpath([real_src, real_dst]) == real_dst:
+                    logger.warning("Mirror delete [%s]: source %r lies inside the destination — skipping cleanup",
+                                   title, apply_replacements(s_abs))
+                    all_errors.append(DeleteError(
+                        path=apply_replacements(d_abs), title=title,
+                        reason=tr("Mirror delete skipped: the source lies inside the destination")))
+                    continue
+                excludes = abs_excludes(excl, s_abs, s_str)
+                others = [p for p in pairs if (p[0], p[1]) != (s_abs, d_abs)]
+                extraneous = [p for p in find_extraneous_paths(s_abs, d_abs, excludes, cancel, progress)
+                              if not _owned_elsewhere(p, others)]
                 if not extraneous or _is_cancelled(cancel):
                     continue
                 proceed = True
@@ -724,6 +767,14 @@ def apply_advanced_options(tasks: list[tuple], *, confirm: "ConfirmFn | None" = 
                 ssh_mirror_pairs.append((s_str, d_str))
             else:
                 logger.info("Mirror delete [%s]: SMB destinations are not supported — skipped", title)
+
+        if any(_overlaps_other(norm_path(d), (norm_path(s), norm_path(d).rstrip("/")), pairs)
+               for s, d in ssh_mirror_pairs):
+            logger.warning("Mirror delete [%s]: remote destination is shared with another source — skipped", title)
+            all_errors.append(DeleteError(
+                path=title, title=title,
+                reason=tr("Mirror delete skipped: several sources share this destination")))
+            ssh_mirror_pairs = []
 
         if ssh_mirror_pairs and not _is_cancelled(cancel):
             if progress is not None:
