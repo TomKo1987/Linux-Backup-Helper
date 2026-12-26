@@ -1713,7 +1713,14 @@ class CopyDialog(_StandardKeysMixin, QDialog):
             del_part = tr(", {n} deleted", n=disp_del) if disp_del else ""
             files_word = tr("files") if c != 1 else tr("file")
             errors_word = tr("errors") if disp_err != 1 else tr("error")
-            if disp_err > 0:
+            if disp_err == 0 and self._not_found_paths:
+                _notify(
+                    tr("{op}: sources not found", op=self._op_text),
+                    tr("{n:,} source(s) do not exist and were not processed",
+                       n=len(self._not_found_paths)),
+                    urgency="critical",
+                )
+            elif disp_err > 0:
                 _notify(
                     tr("{op} completed with errors", op=self._op_text),
                     tr("{c} {files} copied, {s} skipped{deleted}, {e} {errors}",

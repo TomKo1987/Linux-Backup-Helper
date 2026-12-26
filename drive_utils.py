@@ -256,6 +256,9 @@ def unmount_drive(drive: dict) -> tuple[bool, str]:
 def is_smb(path: str) -> bool: return path.startswith(("smb://", "cifs://"))
 
 
+def is_local(path: str) -> bool: return not is_smb(path) and not is_ssh(path)
+
+
 def _is_subpath(parent: str, child: str) -> bool: return (child.rstrip("/") + "/").startswith(parent.rstrip("/") + "/")
 
 
@@ -273,29 +276,20 @@ def exclude_key(path: str) -> str:
 
 def list_directory(path: str) -> list[tuple[str, bool]]:
     if is_smb(path):
-        from copy_worker_core import _SMB_LINE_RE, _parse_smb
-        from copy_worker_smb import _SmbClient, _get_smb_credentials, _smb_ls_body, _smb_output_problem
+        from copy_worker_core import _parse_smb
+        from copy_worker_smb import _SmbClient, _get_smb_credentials, _smb_entries, _smb_output_problem
         host, share, rpath = _parse_smb(path)
         user, pw = _get_smb_credentials()
         proc, out, err = _SmbClient(host, share, user, pw).ls_dir(rpath)
         if proc is None or proc.returncode != 0:
             raise OSError(err.strip() or _smb_output_problem(out, err) or "SMB")
-        entries: list[tuple[str, bool]] = []
-        for line in out.splitlines():
-            line = _smb_ls_body(line)
-            if not line.strip() or line.startswith("\\"):
-                continue
-            m = _SMB_LINE_RE.match(line)
-            if m:
-                name = m.group(1).rstrip()
-                if name not in (".", ".."):
-                    entries.append((name, "D" in m.group(2)))
+        entries = [(name, is_dir) for _cur, name, is_dir, _size, _ts in _smb_entries(out)]
         problem = _smb_output_problem(out, err)
         if problem and not entries:
             raise OSError(problem)
         return entries
     if is_ssh(path):
-        from copy_worker_core import _rsync_list
+        from copy_worker_ssh import _rsync_list
         listed = _rsync_list(path.rstrip("/") + "/")
         if listed is None:
             raise OSError(tr("Cannot read directory: {error}", error=path))
@@ -424,13 +418,21 @@ def _rsync_supports_mkpath() -> bool:
     return tuple(int(x) for x in m.groups()) >= (3, 2, 3)
 
 
+_RSYNC_SIDECAR_FILTERS = (
+    "--delete", "--filter=R *.sqlite-wal", "--filter=R *.sqlite-journal",
+    "--filter=R *.db-wal", "--filter=R *.db-journal", "--filter=P *",
+)
+
+
 def build_rsync_cmd(src: str, dst: str, *, delete: bool = False, exclude: list[str] | None = None,
-                    dry_run: bool = False) -> list[str]:
+                    dry_run: bool = False, drop_sidecars: bool = False,
+                    link_dests: list[str] | None = None,
+                    preserve_attrs: bool = True) -> list[str]:
     info = "progress2,del" if delete else "progress2"
     src, src_port = _rsync_remote_spec(src)
     dst, dst_port = _rsync_remote_spec(dst)
     cmd = [
-        "rsync", "-azH8", "--numeric-ids",
+        "rsync", "-azHS8", "--numeric-ids",
         f"--skip-compress={_RSYNC_SKIP_COMPRESS}",
         "--partial", "--partial-dir=.rsync-partial",
         f"--info={info}", "-e", _rsync_ssh_opts(src_port or dst_port),
@@ -439,10 +441,15 @@ def build_rsync_cmd(src: str, dst: str, *, delete: bool = False, exclude: list[s
         cmd.append("--protect-args")
     if delete:
         cmd.append("--delete")
+    elif drop_sidecars:
+        cmd += _RSYNC_SIDECAR_FILTERS
     if dry_run:
         cmd.append("--dry-run")
     elif _rsync_supports_mkpath():
         cmd.append("--mkpath")
+    if preserve_attrs and not dry_run:
+        cmd += ["--acls", "--xattrs"]
+    cmd += [f"--link-dest={path}" for path in (link_dests or [])]
     for ex in (exclude or []):
         cmd += [f"--exclude={ex}"]
     cmd += ["--", src, dst]

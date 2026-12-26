@@ -14,7 +14,8 @@ from collections.abc import Callable, Iterable
 from functools import lru_cache
 from urllib.parse import urlparse
 
-from drive_utils import is_smb, is_ssh, build_rsync_list_cmd, get_mounts, _SSH_USER_HOST_RE
+from copy_progress import _FLUSH_THRESH
+from drive_utils import is_local, get_mounts
 from state import logger, frozen_safe_env, _current_umask
 from translations import tr
 from translations_backup import register_backup_translations
@@ -33,9 +34,6 @@ _SMB_LS_INDEX_TIMEOUT = 120
 _SMB_FILE_SECS   = 3
 _SMB_MIN_BYTES_PER_SEC = 512 * 1024
 _SMB_CHUNK       = 1_000
-_FLUSH_THRESH    = 2_500
-_FLUSH_INTERVAL  = 0.3
-_ENTRY_EMIT_SECS = 0.5
 _SCAN_EMIT_SECS  = 0.5
 _SCAN_PIPE_BATCH = 128
 _LOCAL_BATCH     = 256
@@ -59,14 +57,13 @@ def _scale_params(total: int) -> tuple[int, int, int]:
     return _LOCAL_BATCH, _FLUSH_THRESH, _SCAN_PIPE_BATCH
 
 
-_RSYNC_DELETE_RE = re.compile(r"^deleting\s+(.+)$")
 _TMP_NAME_RE = re.compile(r"\.\d+\.\d+(?:\.lnk|\.smb)?\.part\Z")
 
 _SKIP_GLOBS: tuple[str, ...] = (
     ".lock", "lockfile", ".lck", ".parentlock",
     "SingletonLock", "SingletonCookie", "SingletonSocket",
     "Network Cache", "startupCache", "jumpListCache", "GPUCache", "ShaderCache",
-    "*.sqlite-wal", "*.sqlite-shm", "*.sqlite-journal", "*.db-wal", "*.db-shm", "*.db-journal",
+    "*.sqlite-shm", "*.db-shm",
     "*.tmp", "*.baklz4",
     "recovery.jsonlz4", "sessionstore-backups",
     "Thumbs.db", ".DS_Store", ".quota", ".user64", ".healthcheck", ".active-update",
@@ -258,7 +255,7 @@ def _check_destination_space(tasks: list[tuple]) -> list[str]:
     checked: set[str] = set()
     warnings: list[str] = []
     for _src, path, *_ in tasks:
-        if is_smb(path) or is_ssh(path) or path in checked:
+        if not is_local(path) or path in checked:
             continue
         checked.add(path)
         probe = _nearest_existing(path)
@@ -291,8 +288,43 @@ def _find_ram_dir() -> str | None:
 
 _SHM_DIR: str | None = _find_ram_dir()
 
-_smb_procs: dict[int, subprocess.Popen] = {}
-_smb_procs_lock = threading.Lock()
+_child_procs: dict[int, subprocess.Popen] = {}
+_child_procs_lock = threading.Lock()
+_KILL_GRACE_S = 5.0
+
+_SQLITE_MAGIC = b"SQLite format 3\x00"
+_SQLITE_SIDECARS = ("-wal", "-journal")
+
+
+def terminate_children() -> None:
+    with _child_procs_lock:
+        procs = list(_child_procs.values())
+    for proc in procs:
+        with contextlib.suppress(OSError):
+            proc.terminate()
+        timer = threading.Timer(_KILL_GRACE_S, proc.kill)
+        timer.daemon = True
+        timer.start()
+
+
+def _is_sqlite(path: str) -> bool:
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return False
+    try:
+        return os.read(fd, len(_SQLITE_MAGIC)) == _SQLITE_MAGIC
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
+def drop_stale_sidecars(dst: str, source_has: Callable[[str], bool]) -> None:
+    stale = [s for s in _SQLITE_SIDECARS if os.path.lexists(dst + s) and not source_has(s)]
+    if stale and _is_sqlite(dst):
+        for suffix in stale:
+            _silent_unlink(dst + suffix)
 
 
 def _scan_dir_entries(src: str, dst: str, excl: frozenset, cancel: threading.Event,
@@ -341,7 +373,13 @@ def _scan_dir_entries(src: str, dst: str, excl: frozenset, cancel: threading.Eve
 
 
 _hardlinks: dict[tuple[int, int], str] = {}
+_hardlink_locks: dict[tuple[int, int], threading.Lock] = {}
 _hardlinks_lock = threading.Lock()
+
+
+def _hardlink_lock(key: tuple[int, int]) -> threading.Lock:
+    with _hardlinks_lock:
+        return _hardlink_locks.setdefault(key, threading.Lock())
 
 
 def _hardlink_lookup(key: tuple[int, int]) -> str:
@@ -354,40 +392,40 @@ def _hardlink_register(key: tuple[int, int], dst: str) -> None:
         _hardlinks.setdefault(key, dst)
 
 
-_link_dests: dict[str, str] = {}
+_link_dests: dict[str, tuple[str, ...]] = {}
 _link_dests_lock = threading.Lock()
 
 
-def set_link_dests(mapping: "dict[str, str] | None") -> None:
+def set_link_dests(mapping: "dict[str, tuple[str, ...]] | None") -> None:
     with _link_dests_lock:
         _link_dests.clear()
         if mapping:
             _link_dests.update(mapping)
 
 
-def link_dest_candidate(dst: str) -> "str | None":
+def link_dest_candidates(dst: str) -> list[str]:
     if not _link_dests:
-        return None
+        return []
     with _link_dests_lock:
-        for root, prev in _link_dests.items():
+        for root, previous in _link_dests.items():
             if dst == root:
-                return prev
+                return list(previous)
             if dst.startswith(root + os.sep):
-                return os.path.join(prev, dst[len(root) + 1:])
-    return None
+                return [os.path.join(prev, dst[len(root) + 1:]) for prev in previous]
+    return []
 
 
 def _reset_dir_caches() -> None:
     _seen_dirs.clear()
     with _hardlinks_lock:
         _hardlinks.clear()
+        _hardlink_locks.clear()
     with _mtime_tol_lock:
         _mtime_tol_cache.clear()
         _src_tol_cache.clear()
     with _perm_caps_lock:
         _perm_caps.clear()
     _dev_rotational.cache_clear()
-    rsync_available.cache_clear()
 
 
 _UMASK = _current_umask()
@@ -743,22 +781,22 @@ def _make_new_dir(path: str) -> "bool | None":
 _HAS_XATTR = hasattr(os, "listxattr") and hasattr(os, "setxattr") and hasattr(os, "getxattr")
 
 
-def _copy_dir_xattrs(src: str, dst: str) -> None:
+def _copy_xattrs(src: "int | str", dst: "int | str") -> None:
     if not _HAS_XATTR:
         return
     try:
-        names = os.listxattr(src, follow_symlinks=False)
+        names = os.listxattr(src)
     except OSError:
         return
     for name in names:
         try:
-            value = os.getxattr(src, name, follow_symlinks=False)
+            value = os.getxattr(src, name)
             with contextlib.suppress(OSError):
-                if os.getxattr(dst, name, follow_symlinks=False) == value:
+                if os.getxattr(dst, name) == value:
                     continue
-            os.setxattr(dst, name, value, follow_symlinks=False)
+            os.setxattr(dst, name, value)
         except OSError as exc:
-            logger.debug("xattr %s of %s not copied: %s", name, src, exc)
+            logger.debug("xattr %s not copied to %s: %s", name, dst, exc)
 
 
 def _apply_dir_attrs(entries: list[tuple[str, str, int, int, int, int, int]]) -> None:
@@ -769,7 +807,7 @@ def _apply_dir_attrs(entries: list[tuple[str, str, int, int, int, int, int]]) ->
         except OSError as exc:
             logger.debug("lstat %s failed: %s", path, exc)
             continue
-        _copy_dir_xattrs(src, path)
+        _copy_xattrs(src, path)
         chowned = False
         if _EUID == 0 and (current.st_uid != uid or current.st_gid != gid):
             try:
@@ -788,154 +826,6 @@ def _apply_dir_attrs(entries: list[tuple[str, str, int, int, int, int, int]]) ->
                 os.utime(path, ns=(atime_ns, mtime_ns))
             except OSError as exc:
                 logger.debug("utime %s failed: %s", path, exc)
-
-
-@lru_cache(maxsize=1)
-def rsync_available() -> bool:
-    return shutil.which("rsync") is not None
-
-
-_RSYNC_ERROR_TAIL = 5
-_RSYNC_LIST_TIMEOUT = 20
-_RSYNC_GLOB_CHARS = re.compile(r"([\\*?\[])")
-_LIKELY_FILE_TAIL_RE = re.compile(r"\.[A-Za-z0-9]{1,8}$")
-_SSH_URL_RE = re.compile(r"^(ssh://(?:[^@/]+@)?[^/]+)(/.*)?$")
-_RSYNC_LIST_LINE_RE = re.compile(
-    r"^([dl\-cbps])[rwxsStT\-]{9}\s+[\d,.]+\s+\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2}\s(.*)$"
-)
-
-
-def _ssh_join(dst_spec: str, rel_path: str) -> str:
-    base = dst_spec.rstrip("/")
-    rel = rel_path.lstrip("/")
-    return f"{base}/{rel}" if rel else base
-
-
-def _rsync_escape_component(name: str) -> str:
-    return _RSYNC_GLOB_CHARS.sub(r"\\\1", name)
-
-
-def _ssh_split(spec: str) -> tuple[str, str]:
-    m = _SSH_URL_RE.match(spec)
-    if m:
-        return m.group(1), (m.group(2) or "")
-    m = _SSH_USER_HOST_RE.match(spec)
-    if m:
-        path = m.group("rpath")
-        return spec[:len(spec) - len(path)], path
-    return spec, ""
-
-
-def _relativize_excludes(raw_excludes: "list | None", base_dir: str, *,
-                         split_fn=None) -> list[str]:
-    patterns: list[str] = []
-    if not raw_excludes:
-        return patterns
-    for ex in raw_excludes:
-        ex_path = split_fn(ex)[1] if split_fn else ex
-        if not ex_path:
-            continue
-        try:
-            rel = os.path.relpath(ex_path, base_dir)
-        except ValueError:
-            continue
-        if rel in (os.curdir, os.pardir) or rel.startswith(os.pardir + os.sep):
-            continue
-        escaped = "/".join(_rsync_escape_component(p) for p in rel.split(os.sep))
-        patterns.append("/" + escaped)
-    return patterns
-
-
-def _rsync_ci_pattern(pattern: str) -> str:
-    return "".join(f"[{c.lower()}{c.upper()}]" if c.isascii() and c.isalpha() else c for c in pattern)
-
-
-_RSYNC_SKIP_PATTERNS: tuple[str, ...] = tuple(_rsync_ci_pattern(g) for g in _SKIP_GLOBS)
-
-
-def _rsync_excludes(src: str, raw_excludes: "list | None") -> "list | None":
-    skip = list(_RSYNC_SKIP_PATTERNS)
-    if is_ssh(src):
-        _prefix, remote_root = _ssh_split(src)
-        base_dir = (remote_root.rstrip("/") if remote_root.endswith("/")
-                    else os.path.dirname(remote_root.rstrip("/") or remote_root))
-        return _relativize_excludes(raw_excludes, base_dir, split_fn=_ssh_split) + skip
-    base_dir = src.rstrip("/") if src.endswith("/") else os.path.dirname(src.rstrip("/") or src)
-    return _relativize_excludes(raw_excludes, base_dir) + skip
-
-
-def _run_capture(cmd: list[str], timeout: float,
-                 cancel: "threading.Event | None" = None) -> "tuple[int, str, str] | None":
-    try:
-        proc = subprocess.Popen(
-            cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-            text=True, encoding="utf-8", errors="replace", env=frozen_safe_env())
-    except OSError as exc:
-        logger.debug("_run_capture: cannot launch %s: %s", cmd[0], exc)
-        return None
-    deadline = time.monotonic() + timeout
-    while True:
-        try:
-            out, err = proc.communicate(timeout=0.25)
-            return proc.returncode, out or "", err or ""
-        except subprocess.TimeoutExpired:
-            if (cancel is not None and cancel.is_set()) or time.monotonic() >= deadline:
-                proc.kill()
-                proc.communicate()
-                return None
-
-
-def _rsync_list(spec: str, cancel: "threading.Event | None" = None) -> "list[tuple[str, str]] | None":
-    if not rsync_available():
-        return None
-    res = _run_capture(build_rsync_list_cmd(spec), _RSYNC_LIST_TIMEOUT, cancel)
-    if res is None:
-        return None
-    rc, out, err = res
-    if rc != 0:
-        logger.debug("rsync --list-only %r failed (exit %d): %s", spec, rc, err.strip()[:200])
-        return None
-    entries: list[tuple[str, str]] = []
-    for line in out.splitlines():
-        m = _RSYNC_LIST_LINE_RE.match(line)
-        if m:
-            name = m.group(2)
-            if m.group(1) == "l":
-                name = name.split(" -> ", 1)[0]
-            entries.append((m.group(1), name))
-    return entries
-
-
-def _remote_kind(spec: str, cancel: "threading.Event | None" = None) -> "str | None":
-    entries = _rsync_list(spec.rstrip("/"), cancel)
-    if not entries:
-        return None
-    kind = entries[0][0]
-    if kind == "d":
-        return "dir"
-    if kind == "l":
-        probe = _rsync_list(spec.rstrip("/") + "/", cancel)
-        return "dir" if probe and probe[0][0] == "d" else "file"
-    return "file"
-
-
-def _ssh_dir_is_empty(src_dir: str, cancel: "threading.Event | None" = None) -> "bool | None":
-    entries = _rsync_list(src_dir.rstrip("/") + "/", cancel)
-    if entries is None:
-        return None
-    return not any(name != "." for _kind, name in entries)
-
-
-def _rsync_src_arg(src: str, cancel: "threading.Event | None" = None) -> str:
-    if src.endswith("/"):
-        return src
-    if is_ssh(src):
-        kind = _remote_kind(src, cancel)
-        if kind is None:
-            tail = src.rstrip("/").rsplit("/", 1)[-1]
-            kind = "file" if _LIKELY_FILE_TAIL_RE.search(tail) else "dir"
-        return f"{src}/" if kind == "dir" else src
-    return f"{src}/" if os.path.isdir(src) else src
 
 
 _SMB_STATUS_TOKEN_RE = re.compile(r"NT_STATUS_[A-Z0-9_]+")

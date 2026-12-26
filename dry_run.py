@@ -1,6 +1,5 @@
 import os
 import threading
-from pathlib import Path
 
 from typing import Any, cast
 from PyQt6.QtCore import Qt, QThread, QTimer, pyqtSignal, QSortFilterProxyModel
@@ -12,8 +11,7 @@ from PyQt6.QtWidgets import (
     QSizePolicy, QStackedWidget,
 )
 
-from copy_worker_core import _is_skipped_name
-from copy_worker import _is_up_to_date_local, _is_symlink_up_to_date
+from backup_compare import CompareResult, compare_pair
 from drive_utils import is_smb, is_ssh
 from state import S
 from themes import current_theme, font_sz
@@ -124,35 +122,24 @@ class _DryRunWorker(QThread):
                 ))
                 continue
 
-            src_p = Path(src_root).expanduser()
-            dst_p = Path(dst_root).expanduser()
-
-            if not src_p.exists():
+            src = os.path.expanduser(src_root)
+            if not os.path.exists(src):
                 errors.append((src_root, tr("Source path does not exist")))
                 continue
 
-            src_abs = str(src_p.resolve())
+            src = os.path.abspath(src)
             if isinstance(excludes, dict):
-                excl_names = (excludes.get(src_abs) or excludes.get(os.path.abspath(str(src_p)))
-                              or excludes.get(src_root) or excludes.get(str(src_p)) or [])
-                excl_set = {os.path.join(src_abs, n) for n in excl_names}
-            elif isinstance(excludes, (set, frozenset, list, tuple)):
-                excl_set = set(excludes)
+                names = excludes.get(src) or excludes.get(src_root) or []
+                excluded = frozenset(os.path.join(src, n) for n in names)
             else:
-                excl_set = set()
+                excluded = frozenset(excludes or ())
 
-            if not src_p.is_dir():
-                self._classify_file(src_p, src_p.name, dst_p, to_copy, to_skip, errors)
-                continue
-
-            try:
-                dst_real = os.path.realpath(dst_p)
-                if dst_real != src_abs and os.path.commonpath([src_abs, dst_real]) == src_abs:
-                    excl_set.add(dst_real)
-            except (OSError, ValueError):
-                pass
-
-            self._walk_dir(src_abs, str(dst_p), excl_set, to_copy, to_skip, errors)
+            result = CompareResult()
+            compare_pair(src, os.path.expanduser(dst_root), excluded, result, self._cancel.is_set)
+            to_copy.extend((name, "new") for name in result.new)
+            to_copy.extend((name, "modified") for name in result.modified)
+            to_skip.extend(result.same)
+            errors.extend(result.errors)
 
         return {
             "title": title,
@@ -161,117 +148,6 @@ class _DryRunWorker(QThread):
             "errors": errors,
             "src_total": len(to_copy) + len(to_skip),
         }
-
-    def _walk_dir(self, src_abs: str, dst_abs: str, excl_set: set,
-                  to_copy: list, to_skip: list, errors: list) -> None:
-
-        stack = [(src_abs, dst_abs)]
-        prefix_len = len(src_abs) if src_abs.endswith(os.sep) else len(src_abs) + 1
-        while stack:
-            if self._cancel.is_set():
-                return
-            cur_src, cur_dst = stack.pop()
-            try:
-                with os.scandir(cur_src) as it:
-                    entries = list(it)
-            except OSError as e:
-                errors.append((cur_src, str(e)))
-                continue
-
-            for entry in entries:
-                if self._cancel.is_set():
-                    return
-                if entry.path in excl_set or _is_skipped_name(entry.name):
-                    continue
-                dst_path = os.path.join(cur_dst, entry.name)
-                try:
-                    is_symlink = entry.is_symlink()
-                    is_dir_eff = (not is_symlink) and entry.is_dir(follow_symlinks=False)
-                except OSError as e:
-                    errors.append((entry.path, str(e)))
-                    continue
-
-                if is_dir_eff:
-                    stack.append((entry.path, dst_path))
-                    continue
-
-                rel = str(entry.path)[prefix_len:]
-                if is_symlink:
-                    self._classify_symlink(entry.path, rel, dst_path, to_copy, to_skip, errors)
-                    continue
-                try:
-                    if not entry.is_file(follow_symlinks=False):
-                        continue
-                    src_stat = entry.stat(follow_symlinks=False)
-                except OSError as e:
-                    errors.append((rel, str(e)))
-                    continue
-                self._classify_stat(rel, entry.path, dst_path, src_stat, to_copy, to_skip)
-
-    @staticmethod
-    def _classify_symlink(
-            src_file_str: str,
-        rel_name: str,
-        dst_file_str: str,
-        to_copy: list[tuple[str, str]],
-        to_skip: list[str],
-        errors: list[tuple[str, str]],
-    ) -> None:
-        try:
-            target = os.readlink(src_file_str)
-        except OSError as e:
-            errors.append((rel_name, str(e)))
-            return
-
-        if not os.path.lexists(dst_file_str):
-            to_copy.append((rel_name, "new"))
-        elif _is_symlink_up_to_date(dst_file_str, target):
-            to_skip.append(rel_name)
-        else:
-            to_copy.append((rel_name, "modified"))
-
-    @staticmethod
-    def _classify_stat(
-            rel_name: str,
-        src_file_str: str,
-        dst_file_str: str,
-        src_stat: "os.stat_result",
-        to_copy: list[tuple[str, str]],
-        to_skip: list[str],
-    ) -> None:
-        try:
-            dst_st = os.lstat(dst_file_str)
-        except OSError:
-            to_copy.append((rel_name, "new"))
-            return
-
-        if _is_up_to_date_local(dst_file_str, src_stat, dst_st=dst_st, probe=False, src=src_file_str):
-            to_skip.append(rel_name)
-        else:
-            to_copy.append((rel_name, "modified"))
-
-    @staticmethod
-    def _classify_file(
-            src_file: Path,
-        rel_name: str,
-        dst_file: Path,
-        to_copy: list[tuple[str, str]],
-        to_skip: list[str],
-        errors: list[tuple[str, str]],
-    ) -> None:
-        src_file_str = str(src_file)
-        dst_file_str = str(dst_file)
-
-        if os.path.islink(src_file_str):
-            _DryRunWorker._classify_symlink(src_file_str, rel_name, dst_file_str, to_copy, to_skip, errors)
-            return
-
-        try:
-            src_stat = src_file.stat()
-        except OSError as e:
-            errors.append((rel_name, str(e)))
-            return
-        _DryRunWorker._classify_stat(rel_name, src_file_str, dst_file_str, src_stat, to_copy, to_skip)
 
 
 def _style_chip_tabs(chips: list[QPushButton], colors: list[str], active_idx: int) -> None:
@@ -659,7 +535,6 @@ class _GlobalViewTab(_ChipStackMixin, QWidget):
         self._switch(idx)
 
 
-# noinspection PyUnresolvedReferences
 class DryRunDialog(_StandardKeysMixin, QDialog):
 
     def __init__(self, parent=None, mode: str = "backup") -> None:
@@ -912,11 +787,12 @@ class DryRunDialog(_StandardKeysMixin, QDialog):
         self._lbl_error.setText("")
 
         self._stop_worker()
-        self._worker = _DryRunWorker(tasks)
-        self._worker.progress.connect(self._on_progress)
-        self._worker.entry_done.connect(self._on_entry_done)
-        self._worker.finished.connect(self._on_finished)
-        self._worker.start()
+        worker = _DryRunWorker(tasks)
+        worker.progress.connect(self._on_progress)
+        worker.entry_done.connect(self._on_entry_done)
+        worker.finished.connect(self._on_finished)
+        self._worker = worker
+        worker.start()
 
     def _cancel(self) -> None:
         if self._worker:

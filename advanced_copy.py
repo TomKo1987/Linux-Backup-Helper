@@ -1,18 +1,17 @@
 import concurrent.futures
+import contextlib
 import os
 import re
 import stat as _stat_mod
 import threading
 from dataclasses import dataclass, field
 from datetime import datetime
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 
-from drive_utils import is_smb, is_ssh, build_rsync_cmd
+from drive_utils import is_local, is_smb, is_ssh, build_rsync_cmd
 from state import apply_replacements, logger
-from copy_worker_core import (
-    VERSION_INCOMPLETE_MARK, _should_skip, _RSYNC_DELETE_RE, _SMB_WORKERS, _run_futures, _run_capture,
-    _rsync_excludes, _rsync_src_arg, _ssh_join,
-)
+from copy_worker_core import VERSION_INCOMPLETE_MARK, _should_skip, _run_futures
+from copy_worker_ssh import _RSYNC_DELETE_RE, _SSH_WORKERS, _run_capture, _rsync_excludes, _rsync_src_arg, _ssh_join
 from copy_progress import STEP_COMPARE, STEP_DELETE, STEP_VERSIONS
 from translations import tr
 
@@ -61,6 +60,7 @@ class VersionPlan:
     path: str
     keep: int
     title: str
+    prune: bool = True
 
 
 @dataclass
@@ -69,11 +69,7 @@ class AdvancedOptionsResult:
     deleted: list[DeletedItem] = field(default_factory=list)
     errors: list[DeleteError] = field(default_factory=list)
     version_plans: list[VersionPlan] = field(default_factory=list)
-    link_dests: dict[str, str] = field(default_factory=dict)
-
-
-def _is_local(path: str) -> bool:
-    return not is_smb(path) and not is_ssh(path)
+    link_dests: dict[str, tuple[str, ...]] = field(default_factory=dict)
 
 
 def _make_traversable(p: str) -> None:
@@ -239,6 +235,12 @@ def begin_version(dst_abs: str) -> str:
     raise FileExistsError(dst_abs)
 
 
+def _link_sources(base: str) -> list[str]:
+    newest = [path for _, path in _existing_versions(base)[-1:]]
+    complete = latest_version_path(base)
+    return list(dict.fromkeys(newest + ([complete] if complete else [])))
+
+
 def latest_version_path(base: str) -> "str | None":
     versions = _existing_versions(base)
     for _, path in reversed(versions):
@@ -248,12 +250,12 @@ def latest_version_path(base: str) -> "str | None":
 
 
 def previous_version_target(src: str, dst: str) -> "str | None":
-    if not _is_local(dst):
+    if not is_local(dst):
         return None
     latest = latest_version_path(os.path.abspath(os.path.expanduser(dst)))
     if latest is None:
         return None
-    if src and _is_local(src):
+    if src and is_local(src):
         s_abs = os.path.abspath(os.path.expanduser(src))
         if os.path.lexists(s_abs) and not os.path.isdir(s_abs):
             return os.path.join(latest, os.path.basename(s_abs))
@@ -293,18 +295,21 @@ def finalize_version(plan: VersionPlan, success: bool,
         logger.warning("Versioned archive [%s]: could not clear marker in %r: %s",
                        plan.title, apply_replacements(plan.path), exc)
         return [], []
+    if not plan.prune:
+        logger.warning("Versioned archive [%s]: a source was missing or empty — old versions are kept",
+                       plan.title)
+        return [], []
     return prune_old_versions(plan.base, plan.keep, title=plan.title, cancel=cancel, progress=progress)
 
 
 def _version_file_source(version_path: str, dst: str) -> "str | None":
-    if not _is_local(dst):
-        return None
-    dst_abs = os.path.abspath(os.path.expanduser(dst))
+    remote = not is_local(dst)
+    dst_abs = dst.rstrip("/") if remote else os.path.abspath(os.path.expanduser(dst))
     name = os.path.basename(dst_abs)
     candidate = os.path.join(version_path, name)
     if not name or not os.path.lexists(candidate) or os.path.isdir(candidate):
         return None
-    if os.path.lexists(dst_abs):
+    if not remote and os.path.lexists(dst_abs):
         return None if os.path.isdir(dst_abs) else candidate
     try:
         with os.scandir(version_path) as it:
@@ -320,7 +325,7 @@ def resolve_restore_sources(src_list: list[str], excl: dict,
     new_excl: dict = dict(excl)
     for idx, s in enumerate(src_list):
         s_str = str(s)
-        if not _is_local(s_str):
+        if not is_local(s_str):
             new_src.append(s_str)
             continue
         base = os.path.abspath(os.path.expanduser(s_str))
@@ -431,6 +436,25 @@ def find_extraneous_paths(src_abs: str, dst_abs: str, excludes: frozenset,
     return extraneous
 
 
+@contextlib.contextmanager
+def _writable_parent(path: str) -> Iterator[None]:
+    parent = os.path.dirname(path)
+    mode: int | None = None
+    try:
+        st = os.stat(parent)
+        if st.st_uid == os.geteuid() and st.st_mode & 0o700 != 0o700:
+            os.chmod(parent, _stat_mod.S_IMODE(st.st_mode) | 0o700)
+            mode = _stat_mod.S_IMODE(st.st_mode)
+    except OSError as exc:
+        logger.debug("cannot unlock %r: %s", apply_replacements(parent), exc)
+    try:
+        yield
+    finally:
+        if mode is not None:
+            with contextlib.suppress(OSError):
+                os.chmod(parent, mode)
+
+
 def delete_paths(paths: list[str], title: str = "", reason: str | None = None,
                  cancel: "threading.Event | None" = None,
                  progress: "ProgressFn | None" = None) -> tuple[list[DeletedItem], list[DeleteError]]:
@@ -447,12 +471,13 @@ def delete_paths(paths: list[str], title: str = "", reason: str | None = None,
                 p_st = os.lstat(p)
             except FileNotFoundError:
                 continue
-            if _stat_mod.S_ISDIR(p_st.st_mode):
-                sz = _rmtree_with_size(p, cancel, counter)
-            else:
-                sz = 0 if _stat_mod.S_ISLNK(p_st.st_mode) else p_st.st_size
-                os.remove(p)
-                counter()
+            with _writable_parent(p):
+                if _stat_mod.S_ISDIR(p_st.st_mode):
+                    sz = _rmtree_with_size(p, cancel, counter)
+                else:
+                    sz = 0 if _stat_mod.S_ISLNK(p_st.st_mode) else p_st.st_size
+                    os.remove(p)
+                    counter()
             deleted.append(DeletedItem(path=p, title=title, reason=reason, size=sz))
         except _Cancelled:
             break
@@ -566,7 +591,7 @@ def _resolve_ssh_mirror_delete(ssh_pairs: list[tuple[str, str]], excl, title: st
                 stop.set()
 
         with concurrent.futures.ThreadPoolExecutor(
-                max_workers=min(_SMB_WORKERS, len(ssh_pairs))) as pool:
+                max_workers=min(_SSH_WORKERS, len(ssh_pairs))) as pool:
             futs = [pool.submit(_run_one, i, s, d) for i, (s, d) in enumerate(ssh_pairs)]
             _run_futures(futs, stop, "ssh mirror preview")
 
@@ -607,7 +632,7 @@ def _target_pairs(tasks: list[tuple], is_restore: bool) -> list[tuple[str, str, 
         versioned = bool((details or {}).get("versioned_archive")) and not is_restore
         for s, d in zip(src_list, dst_list, strict=True):
             src, dst = norm_path(str(s)), norm_path(str(d))
-            pairs.append((src, dst.rstrip("/"), versioned or not _is_local(src)))
+            pairs.append((src, dst.rstrip("/"), versioned or not is_local(src)))
     return pairs
 
 
@@ -637,8 +662,9 @@ def apply_advanced_options(tasks: list[tuple], *, confirm: "ConfirmFn | None" = 
     result = []
     all_deleted: list[DeletedItem] = []
     all_errors: list[DeleteError] = []
-    version_plans: list[VersionPlan] = []
-    link_dests: dict[str, str] = {}
+    version_plans: dict[str, VersionPlan] = {}
+    previous_versions: dict[str, list[str]] = {}
+    link_dests: dict[str, tuple[str, ...]] = {}
     pairs = _target_pairs(tasks, is_restore)
 
     for src_list, dst_list, title, excl, pre_hooks, post_hooks, details in tasks:
@@ -678,26 +704,32 @@ def apply_advanced_options(tasks: list[tuple], *, confirm: "ConfirmFn | None" = 
             if _is_cancelled(cancel):
                 break
             s_str, d_str = str(s), str(d)
-            s_local, d_local = _is_local(s_str), _is_local(d_str)
+            s_local, d_local = is_local(s_str), is_local(d_str)
 
             if versioned:
                 if d_local:
                     d_abs = os.path.abspath(os.path.expanduser(d_str))
                     try:
-                        previous = latest_version_path(d_abs)
-                        new_path = begin_version(d_abs)
-                        eff_dst[i] = new_path
-                        prev_root = previous
+                        plan = version_plans.get(d_abs)
+                        if plan is None:
+                            previous_versions[d_abs] = _link_sources(d_abs)
+                            plan = VersionPlan(base=d_abs, path=begin_version(d_abs),
+                                               keep=max_versions, title=title)
+                            version_plans[d_abs] = plan
+                        elif plan.title != title:
+                            plan.title = ""
+                        previous = previous_versions[d_abs]
+                        eff_dst[i] = plan.path
                         if s_local:
                             s_abs = os.path.abspath(os.path.expanduser(s_str))
-                            if os.path.lexists(s_abs) and not os.path.isdir(s_abs):
-                                eff_dst[i] = os.path.join(new_path, os.path.basename(s_abs))
-                                if previous is not None:
-                                    prev_root = os.path.join(previous, os.path.basename(s_abs))
-                        if prev_root is not None:
-                            link_dests[eff_dst[i]] = prev_root
-                        version_plans.append(VersionPlan(base=d_abs, path=new_path,
-                                                         keep=max_versions, title=title))
+                            if not os.path.exists(s_abs) or (os.path.isdir(s_abs) and not _has_entries(s_abs)):
+                                plan.prune = False
+                            elif not os.path.isdir(s_abs):
+                                name = os.path.basename(s_abs)
+                                eff_dst[i] = os.path.join(plan.path, name)
+                                previous = [os.path.join(p, name) for p in previous]
+                        if previous:
+                            link_dests[eff_dst[i]] = tuple(previous)
                     except OSError as exc:
                         logger.warning(
                             "Versioned archive [%s]: could not prepare %r — destination skipped "
@@ -791,4 +823,4 @@ def apply_advanced_options(tasks: list[tuple], *, confirm: "ConfirmFn | None" = 
         result.append((src_list, eff_dst, title, excl, pre_hooks, post_hooks, mirror_remote))
 
     return AdvancedOptionsResult(tasks=result, deleted=all_deleted, errors=all_errors,
-                                 version_plans=version_plans, link_dests=link_dests)
+                                 version_plans=list(version_plans.values()), link_dests=link_dests)

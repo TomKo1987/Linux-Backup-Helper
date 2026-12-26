@@ -221,7 +221,7 @@ def copy_logic_tooltip() -> str:
         +
         tr(
             "<b>SSH (rsync) Logic:</b><br>"
-            "- Transfers use <code>rsync -azH8</code>; rsync's own quick-check (size + modification time) decides what needs copying — files that already match are skipped without re-reading their content.<br>"
+            "- Transfers use <code>rsync -azHAX8</code>; rsync's own quick-check (size + modification time) decides what needs copying — files that already match are skipped without re-reading their content.<br>"
             "- Remote paths accept both <code>'user@host:/path'</code> and the bare rsync form <code>'host:/path'</code> (no explicit user). <code>'ssh://user@host/path'</code> works too.<br>"
             "- Connections run non-interactively (<code>BatchMode</code>), so key-based authentication must already be set up.<br>"
             "- New SSH host keys are trusted automatically on first connection (<code>StrictHostKeyChecking=accept-new</code>, if the installed OpenSSH supports it); if a host's key later <b>changes</b>, the connection is refused rather than silently accepted.<br>"

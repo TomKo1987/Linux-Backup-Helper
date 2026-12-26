@@ -289,18 +289,9 @@ LANGUAGES: dict[str, dict[str, str]] = {
         ', {n_warn} with warnings': ', {n_warn} mit Warnungen',
         'All checks passed': 'Alle Prüfungen bestanden',
         'Backup Integrity Check': 'Backup-Integritätsprüfung',
-        'Backup may be stale — destination last updated {dst_age}, source changed {src_age}':
-            'Backup könnte veraltet sein — Ziel zuletzt aktualisiert vor {dst_age}, Quelle geändert vor {src_age}',
         'Checking {n} entries…': '{n} Einträge werden geprüft…',
-        'Checks each backup entry:\n  • Source & destination exist\n  • Destination is not significantly smaller than source\n  • Top-level items are not missing\n  • Destination has been updated recently relative to source\n\nClick ▶ Run Check to begin.':
-            'Prüft jeden Backup-Eintrag:\n  • Quelle & Ziel existieren\n  • Ziel ist nicht wesentlich kleiner als die Quelle\n  • Elemente der obersten Ebene fehlen nicht\n  • Ziel wurde relativ zur Quelle kürzlich aktualisiert\n\nKlicken Sie auf ▶ Prüfung starten, um zu beginnen.',
-        'Destination is only {pct:.0f}% of source size ({dst_size} vs {src_size})':
-            'Ziel hat nur {pct:.0f}% der Größe der Quelle ({dst_size} vs {src_size})',
         'Destination missing: {path}': 'Ziel fehlt: {path}',
         'Done — {n_ok}/{total} OK': 'Fertig — {n_ok}/{total} OK',
-        'Fewer files at destination: {dst_count} vs {src_count}':
-            'Weniger Dateien am Ziel: {dst_count} vs {src_count}',
-        'Missing in destination: {names}': 'Fehlt am Ziel: {names}',
         'No active entries found.': 'Keine aktiven Einträge gefunden.',
         'Remote (SMB/SSH) path — not checked by Integrity Checker (local-filesystem check only; this is not a failure): {remote}':
             'Entfernter (SMB/SSH) Pfad — wird von der Integritätsprüfung nicht geprüft (nur lokale Dateisystemprüfung; dies ist kein Fehler): {remote}',
@@ -308,11 +299,6 @@ LANGUAGES: dict[str, dict[str, str]] = {
         'Source missing: {path}': 'Quelle fehlt: {path}',
         'Source/destination count mismatch ({n_src} source(s) vs {n_dst} destination(s)) — extra entries were not checked':
             'Anzahl von Quelle/Ziel stimmt nicht überein ({n_src} Quelle(n) vs {n_dst} Ziel(e)) — zusätzliche Einträge wurden nicht geprüft',
-        'future': 'Zukunft',
-        '{n} top-level items missing in destination': '{n} Elemente der obersten Ebene fehlen am Ziel',
-        '{n}d ago': 'vor {n}T',
-        '{n}h ago': 'vor {n}Std',
-        '{n}m ago': 'vor {n}Min',
         '+ Add Dotfile': '+ Dotfile hinzufügen',
         '<b>Source:</b><br>{src}<br><br><b>Destination:</b><br>{dst}<br><br><i>Left-click to change status. Click + to expand &amp; edit.</i><br><br>{legend}':
             '<b>Quelle:</b><br>{src}<br><br><b>Ziel:</b><br>{dst}<br><br><i>Linksklick zum Ändern des Status. Klicken Sie auf +, um zu erweitern &amp; zu bearbeiten.</i><br><br>{legend}',
@@ -1851,18 +1837,9 @@ LANGUAGES: dict[str, dict[str, str]] = {
         ', {n_warn} with warnings': ', {n_warn} avec avertissements',
         'All checks passed': 'Toutes les vérifications ont réussi',
         'Backup Integrity Check': "Vérification de l'intégrité de la sauvegarde",
-        'Backup may be stale — destination last updated {dst_age}, source changed {src_age}':
-            'La sauvegarde est peut-être obsolète — destination mise à jour {dst_age}, source modifiée {src_age}',
         'Checking {n} entries…': 'Vérification de {n} entrées…',
-        'Checks each backup entry:\n  • Source & destination exist\n  • Destination is not significantly smaller than source\n  • Top-level items are not missing\n  • Destination has been updated recently relative to source\n\nClick ▶ Run Check to begin.':
-            "Vérifie chaque entrée de sauvegarde :\n  • La source et la destination existent\n  • La destination n'est pas nettement plus petite que la source\n  • Aucun élément de premier niveau ne manque\n  • La destination a été mise à jour récemment par rapport à la source\n\nCliquez sur ▶ Lancer la vérification pour commencer.",
-        'Destination is only {pct:.0f}% of source size ({dst_size} vs {src_size})':
-            'La destination ne représente que {pct:.0f} % de la taille de la source ({dst_size} vs {src_size})',
         'Destination missing: {path}': 'Destination manquante : {path}',
         'Done — {n_ok}/{total} OK': 'Terminé — {n_ok}/{total} OK',
-        'Fewer files at destination: {dst_count} vs {src_count}':
-            'Moins de fichiers à la destination : {dst_count} vs {src_count}',
-        'Missing in destination: {names}': 'Manquant à la destination : {names}',
         'No active entries found.': 'Aucune entrée active trouvée.',
         'Remote (SMB/SSH) path — not checked by Integrity Checker (local-filesystem check only; this is not a failure): {remote}':
             "Chemin distant (SMB/SSH) — non vérifié par le vérificateur d'intégrité (vérification du système de fichiers local uniquement ; ce n'est pas un échec) : {remote}",
@@ -1870,11 +1847,6 @@ LANGUAGES: dict[str, dict[str, str]] = {
         'Source missing: {path}': 'Source manquante : {path}',
         'Source/destination count mismatch ({n_src} source(s) vs {n_dst} destination(s)) — extra entries were not checked':
             "Nombre de sources/destinations incohérent ({n_src} source(s) vs {n_dst} destination(s)) — les entrées supplémentaires n'ont pas été vérifiées",
-        'future': 'futur',
-        '{n} top-level items missing in destination': '{n} éléments de premier niveau manquants à la destination',
-        '{n}d ago': 'il y a {n} j',
-        '{n}h ago': 'il y a {n} h',
-        '{n}m ago': 'il y a {n} min',
         '+ Add Dotfile': '+ Ajouter un dotfile',
         '<b>Source:</b><br>{src}<br><br><b>Destination:</b><br>{dst}<br><br><i>Left-click to change status. Click + to expand &amp; edit.</i><br><br>{legend}':
             '<b>Source :</b><br>{src}<br><br><b>Destination :</b><br>{dst}<br><br><i>Clic gauche pour changer le statut. Cliquez sur + pour développer &amp; modifier.</i><br><br>{legend}',
@@ -3415,18 +3387,9 @@ LANGUAGES: dict[str, dict[str, str]] = {
         ', {n_warn} with warnings': ', {n_warn} con advertencias',
         'All checks passed': 'Todas las comprobaciones superadas',
         'Backup Integrity Check': 'Comprobación de integridad de la copia de seguridad',
-        'Backup may be stale — destination last updated {dst_age}, source changed {src_age}':
-            'La copia de seguridad podría estar desactualizada — destino actualizado por última vez hace {dst_age}, origen modificado hace {src_age}',
         'Checking {n} entries…': 'Comprobando {n} entradas…',
-        'Checks each backup entry:\n  • Source & destination exist\n  • Destination is not significantly smaller than source\n  • Top-level items are not missing\n  • Destination has been updated recently relative to source\n\nClick ▶ Run Check to begin.':
-            'Comprueba cada entrada de la copia de seguridad:\n  • El origen y el destino existen\n  • El destino no es significativamente más pequeño que el origen\n  • No faltan elementos de nivel superior\n  • El destino se ha actualizado recientemente en relación con el origen\n\nHaga clic en ▶ Ejecutar comprobación para comenzar.',
-        'Destination is only {pct:.0f}% of source size ({dst_size} vs {src_size})':
-            'El destino solo tiene el {pct:.0f}% del tamaño del origen ({dst_size} vs {src_size})',
         'Destination missing: {path}': 'Falta el destino: {path}',
         'Done — {n_ok}/{total} OK': 'Listo — {n_ok}/{total} OK',
-        'Fewer files at destination: {dst_count} vs {src_count}':
-            'Menos archivos en el destino: {dst_count} vs {src_count}',
-        'Missing in destination: {names}': 'Falta en el destino: {names}',
         'No active entries found.': 'No se encontraron entradas activas.',
         'Remote (SMB/SSH) path — not checked by Integrity Checker (local-filesystem check only; this is not a failure): {remote}':
             'Ruta remota (SMB/SSH) — no comprobada por el comprobador de integridad (solo comprueba el sistema de archivos local; esto no es un fallo): {remote}',
@@ -3434,11 +3397,6 @@ LANGUAGES: dict[str, dict[str, str]] = {
         'Source missing: {path}': 'Falta el origen: {path}',
         'Source/destination count mismatch ({n_src} source(s) vs {n_dst} destination(s)) — extra entries were not checked':
             'Discrepancia en el número de orígenes/destinos ({n_src} origen(es) vs {n_dst} destino(s)) — las entradas adicionales no se comprobaron',
-        'future': 'futuro',
-        '{n} top-level items missing in destination': 'Faltan {n} elementos de nivel superior en el destino',
-        '{n}d ago': 'hace {n} d',
-        '{n}h ago': 'hace {n} h',
-        '{n}m ago': 'hace {n} min',
         '+ Add Dotfile': '+ Añadir dotfile',
         '<b>Source:</b><br>{src}<br><br><b>Destination:</b><br>{dst}<br><br><i>Left-click to change status. Click + to expand &amp; edit.</i><br><br>{legend}':
             '<b>Origen:</b><br>{src}<br><br><b>Destino:</b><br>{dst}<br><br><i>Clic izquierdo para cambiar el estado. Haga clic en + para expandir y editar.</i><br><br>{legend}',

@@ -1,10 +1,14 @@
 import threading
+import time
 from collections import deque
 from dataclasses import dataclass
 
 COST_FILE = 128 * 1024
 COST_SKIP = 4 * 1024
 COST_REMOTE_TASK = 64 * 1024 * 1024
+_FLUSH_THRESH = 2_500
+_FLUSH_INTERVAL = 0.3
+_ENTRY_EMIT_SECS = 0.5
 BAR_RANGE = 10_000
 HEAD_RANGE = BAR_RANGE // 20
 TAIL_RANGE = BAR_RANGE // 10
@@ -302,3 +306,130 @@ class ProgressModel:
             files_per_s=per_s,
             eta_s=eta,
         )
+
+
+def _bump_count(tc: dict, title: str, idx: int) -> None:
+    counts = tc.get(title)
+    if counts is None:
+        counts = tc[title] = [0, 0, 0, 0]
+    counts[idx] += 1
+
+
+class _EntryTracker:
+
+    __slots__ = ("_counts", "_emitted", "_last_emit", "_lock", "_signal")
+
+    def __init__(self, signal=None) -> None:
+        self._lock   = threading.Lock()
+        self._signal = signal
+        self._counts:  dict[str, list[int]] = {}
+        self._emitted: dict[str, list[int]] = {}
+        self._last_emit = time.monotonic()
+
+    def batch_update(self, counts: dict) -> None:
+        if not counts:
+            return
+        with self._lock:
+            for title, vals in counts.items():
+                if not title:
+                    continue
+                c = self._counts.get(title)
+                if c is None:
+                    c = self._counts[title] = [0, 0, 0, 0]
+                c[0] += vals[0]
+                c[1] += vals[1]
+                c[2] += vals[2]
+                c[3] += vals[3] if len(vals) > 3 else 0
+        self.emit_deltas()
+
+    def emit_deltas(self, *, force: bool = False) -> None:
+        signal = self._signal
+        if signal is None:
+            return
+        now = time.monotonic()
+        with self._lock:
+            if not force and (now - self._last_emit) < _ENTRY_EMIT_SECS:
+                return
+            self._last_emit = now
+            pending: list[tuple[str, list[int]]] = []
+            for title, cur in self._counts.items():
+                prev = self._emitted.get(title)
+                if prev is None:
+                    prev = self._emitted[title] = [0, 0, 0, 0]
+                delta = [cur[i] - prev[i] for i in range(4)]
+                if any(delta):
+                    prev[:] = cur
+                    pending.append((title, delta))
+        for title, d in pending:
+            signal.emit(title, d[0], d[1], d[2], d[3])
+
+    def emit_final(self) -> None:
+        self.emit_deltas(force=True)
+
+    def error_count(self, title: str) -> int:
+        with self._lock:
+            c = self._counts.get(title)
+            return c[2] if c else 0
+
+
+class _Flusher:
+    __slots__ = ("_de", "_er", "_flush_thresh", "_last_flush_t", "_lock", "_meter", "_ok", "_signal", "_sk")
+
+    def __init__(self, signal, meter: ProgressMeter, flush_thresh: int = _FLUSH_THRESH) -> None:
+        self._signal       = signal
+        self._meter        = meter
+        self._flush_thresh = flush_thresh
+        self._lock         = threading.Lock()
+        self._ok: list     = []
+        self._sk: list     = []
+        self._er: list     = []
+        self._de: list     = []
+        self._last_flush_t = time.monotonic()
+
+    def counts(self) -> tuple[int, int, int, int]:
+        return self._meter.counts()
+
+    def set_flush_thresh(self, thresh: int) -> None:
+        with self._lock:
+            self._flush_thresh = thresh
+
+    def push(self, ok=(), sk=(), er=(), de=(), *, work: "int | None" = None,
+             release_work: int = 0, release_size: int = 0, force: bool = False) -> None:
+        if ok or sk or er or de or release_work or release_size:
+            if work is None:
+                work = COST_FILE * (len(ok) + len(sk) + len(er))
+            self._meter.record(ok, sk, er, de, work=work, release_work=release_work, release_size=release_size)
+        now = time.monotonic()
+        with self._lock:
+            self._ok.extend(ok)
+            self._sk.extend(sk)
+            self._er.extend(er)
+            self._de.extend(de)
+            n = len(self._ok) + len(self._sk) + len(self._er) + len(self._de)
+            if n == 0:
+                return
+            timed_out = (now - self._last_flush_t) >= _FLUSH_INTERVAL
+            if not force and n < self._flush_thresh and not timed_out:
+                return
+            payload_ok, self._ok = self._ok, []
+            payload_sk, self._sk = self._sk, []
+            payload_er, self._er = self._er, []
+            payload_de, self._de = self._de, []
+            self._last_flush_t = now
+        self._signal.emit(payload_ok, payload_sk, payload_er, payload_de)
+
+    def flush(self) -> None:
+        self.push(force=True)
+
+
+def _push_errors(flusher: _Flusher, tracker: _EntryTracker,
+                 errors: "list[tuple[str, str, str]]") -> None:
+    if not errors:
+        return
+    flusher.push(er=[(src, msg, 0) for src, msg, _t in errors], force=True)
+    counts: dict = {}
+    for _src, _msg, title in errors:
+        if title:
+            counts.setdefault(title, [0, 0, 0, 0])[2] += 1
+    if counts:
+        tracker.batch_update(counts)
