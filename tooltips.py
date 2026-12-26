@@ -221,19 +221,19 @@ def copy_logic_tooltip() -> str:
         +
         tr(
             "<b>SSH (rsync) Logic:</b><br>"
-            "- Transfers use <code>rsync -azHAX8</code>; rsync's own quick-check (size + modification time) decides what needs copying — files that already match are skipped without re-reading their content.<br>"
+            "- Transfers use <code>rsync -azHAXS8</code>; rsync's own quick-check (size + modification time) decides what needs copying — files that already match are skipped without re-reading their content.<br>"
             "- Remote paths accept both <code>'user@host:/path'</code> and the bare rsync form <code>'host:/path'</code> (no explicit user). <code>'ssh://user@host/path'</code> works too.<br>"
             "- Connections run non-interactively (<code>BatchMode</code>), so key-based authentication must already be set up.<br>"
             "- New SSH host keys are trusted automatically on first connection (<code>StrictHostKeyChecking=accept-new</code>, if the installed OpenSSH supports it); if a host's key later <b>changes</b>, the connection is refused rather than silently accepted.<br>"
             "- Mirror mode uses rsync's <code>--delete</code> flag; with confirmation enabled, deletions are always previewed first via a harmless <code>--dry-run</code> pass.<br>"
-            "- <code>-a</code> does not include ACLs or extended attributes, so they are <b>not</b> transferred over SSH.<br><br>"
+            "- ACLs and extended attributes are transferred as well; if the destination does not support them, the transfer is retried without them.<br><br>"
         )
         +
         tr(
             "<b>Junk / Cache Skip-List</b> — applied consistently across <b>Local, SMB, and SSH</b> transfers alike. Entries are matched by name, as files or folders at any depth:<br>"
             "- <b>Locks &amp; Handles:</b> <code>.lock</code>, <code>lockfile</code>, <code>.lck</code>, <code>.parentlock</code>, <code>SingletonLock</code>, <code>SingletonCookie</code>, <code>SingletonSocket</code><br>"
             "- <b>Browser Caches:</b> <code>Network Cache</code>, <code>startupCache</code>, <code>jumpListCache</code>, <code>GPUCache</code>, <code>ShaderCache</code><br>"
-            "- <b>Active DB states:</b> <code>*.sqlite-wal</code>, <code>*.sqlite-shm</code>, <code>*.sqlite-journal</code>, <code>*.db-wal</code>, <code>*.db-shm</code>, <code>*.db-journal</code><br>"
+            "- <b>Active DB states:</b> <code>*.sqlite-shm</code>, <code>*.db-shm</code> (<code>-wal</code> and <code>-journal</code> files are copied together with their database)<br>"
             "- <b>System &amp; Temp:</b> <code>Thumbs.db</code>, <code>.DS_Store</code>, <code>*.tmp</code>, <code>*.baklz4</code>, <code>recovery.jsonlz4</code>, <code>sessionstore-backups</code><br>"
             "- <b>Hidden system markers:</b> <code>.quota</code>, <code>.user64</code>, <code>.healthcheck</code>, <code>.active-update</code>, <code>.backup-helper-incomplete</code><br>"
             "<i>Note: The matching is case-insensitive for Local, SMB and SSH alike (‘THUMBS.DB’ is skipped just like ‘Thumbs.db’).</i><br><br>"

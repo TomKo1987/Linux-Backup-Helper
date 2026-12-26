@@ -86,7 +86,7 @@ if ! command -v smbclient &> /dev/null; then
     case "$response" in
         [yY][eE][sS]|[yY])
             case "$DISTRO" in
-                arch)    sudo pacman -Syu --noconfirm --needed samba ;;
+                arch)    sudo pacman -Syu --noconfirm --needed smbclient ;;
                 debian)  sudo DEBIAN_FRONTEND=noninteractive apt-get update -q && \
                          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y smbclient cifs-utils ;;
                 fedora)  sudo dnf install -y samba-client cifs-utils ;;

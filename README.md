@@ -18,7 +18,9 @@ The idea behind this project is to automatically configure a newly installed Lin
 - Customizable headers and layouts for different backup types
 - **Scan & Verify** — scan your system and compare it against your profile
 - **Dry Run** — preview backup or restore operations (new/updated/skipped files) before anything is actually copied
-- **Integrity Checker** — quickly check that local backup destinations are complete and up to date
+- **Integrity Checker** — check file by file that local backup destinations are complete and up to date
+- **Mirror Mode** — optionally delete destination files that no longer exist in the source
+- **Versioned Archives** — optionally keep every backup run as its own snapshot folder
 - **Disk Analyzer** — scan disk usage and identify space usage
 - **Dotfiles Manager** — deploy and back up dotfiles with diff view before overwriting
 - **Scheduler** — automate backups via systemd user timers, with configurable interval and AC-power-only option
@@ -51,8 +53,10 @@ The idea behind this project is to automatically configure a newly installed Lin
 - rsync's own quick-check (size and modification time) decides what is copied.
 
 **Always skipped:**
-- Lock and cache files such as `Singleton*`, `lockfile`, `*.sqlite-wal`, `Thumbs.db` or `.DS_Store` (matched case-insensitively, at any depth).
+- Lock, cache and temporary files such as `SingletonLock`, `lockfile`, `*.sqlite-shm`, `*.tmp`, `Thumbs.db` or `.DS_Store` (matched case-insensitively, at any depth).
 - Source paths that do not exist (shown with the reason *"Path does not exist — skipping"*).
+
+SQLite side files (`-wal`, `-journal`) are **not** skipped, because they can hold data that is not yet written to the database itself. Outdated side files left next to a copied database at the destination are removed.
 
 Skipped files are shown in the **Skipped** tab, files that are already current with the reason *"Up to date"*.
 
@@ -62,6 +66,25 @@ If an error occurs during copying (permission denied, network issues, etc.) the 
 **Summary:**  
 The summary shows the total number of processed, copied, skipped, and error files.  
 The tooltip colour-codes the results: green = copied, yellow = skipped, red = errors.
+
+---
+
+## Mirror Mode and Versioned Archives
+
+Both options are set per backup entry, are disabled by default and only apply to backups, never to restores.
+
+**Mirror mode** deletes files and folders in the destination that no longer exist in the source. Excluded items and files on the skip-list are left untouched.
+
+- Supported for local-to-local paths and for pairs with an SSH source or destination. It is not supported if SMB is involved.
+- Nothing is deleted if a local source folder is missing, empty or unreadable.
+- A confirmation listing the items to be deleted is shown by default. Runs without an interactive session (e.g. scheduled runs) delete nothing while this confirmation is enabled.
+
+**Versioned archive folders** create a new subfolder named `<number> - <date> <time>` in a local destination on every run.
+
+- Unchanged files are hardlinked to the previous version if the file system supports it, so they take no additional space.
+- A limit for the number of versions to keep can be set; `0` keeps all of them.
+- A run that ends with errors is kept as an incomplete version. Restore reads from the newest complete version.
+- Mirror mode is ignored while this option is enabled.
 
 ---
 
@@ -145,14 +168,14 @@ The **🔎 Dry Run** dialog previews a backup or restore operation without copyi
 
 ## Integrity Checker
 
-The **Integrity Checker** gives a quick health check of your backup entries. For each entry it compares source and destination (both must be local; SMB and SSH paths are reported as not checked) and flags:
+The **Integrity Checker** compares every file of each backup entry with its destination (both must be local; SMB and SSH paths are reported as not checked) and flags:
 
 - a missing source or destination,
-- a destination that is much smaller than the source or contains noticeably fewer files,
-- top-level items that exist in the source but not in the destination,
-- a backup that looks stale (destination not updated for more than a week while the source changed later).
+- files that are missing in the destination,
+- files whose size, modification time or permissions differ from the source,
+- items that could not be read.
 
-It compares file counts, total size, newest modification time and top-level names; it does not hash file contents.
+Excluded items and files on the skip-list are ignored. For entries with versioned archive folders, the source is compared with the previous version. File contents are only compared if **Verify file contents (slow)** is enabled.
 
 ---
 
@@ -257,7 +280,7 @@ smb://192.168.0.53/share/mydata
 **On your local machine** (`smbclient` is needed to communicate with the share):
 
 - `smbclient` must be installed locally. The `install.sh` script will ask you whether to install it.
-- On Arch-based systems, installing the `samba` package automatically includes `smbclient`.
+- On Arch-based systems: `sudo pacman -S smbclient`
 - On Debian/Ubuntu: `sudo apt install smbclient`
 - On Fedora: `sudo dnf install samba-client`
 - On openSUSE: `sudo zypper install samba-client`
@@ -424,7 +447,7 @@ The UI is available in **English, German (Deutsch), French (Français), and Span
 - The switch takes effect immediately across the whole application — no restart required.
 - The selected language is saved to your profile and used again on the next launch.
 
-Want to add another language or improve an existing translation? All UI strings live in a single file, [`translations.py`](translations.py), as plain dictionaries — no build step or extraction tooling needed. Pull requests adding new languages are welcome.
+Want to add another language or improve an existing translation? UI strings live in [`translations.py`](translations.py), [`translations_backup.py`](translations_backup.py) and [`firewall_translations.py`](firewall_translations.py) as plain dictionaries — no build step or extraction tooling needed. Pull requests adding new languages are welcome.
 
 ---
 

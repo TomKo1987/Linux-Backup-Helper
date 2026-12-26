@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=61", "wheel"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -7,7 +7,8 @@ name = "linux-backup-helper"
 version = "1.0.0"
 description = "Graphical backup and system management tool for Linux"
 readme = "README.md"
-license = { file = "LICENSE.txt" }
+license = "MIT"
+license-files = ["LICENSE.txt"]
 requires-python = ">=3.10"
 dependencies = [
     "PyQt6>=6.4,<7",
@@ -22,6 +23,7 @@ backup-helper = "main:main"
 [tool.setuptools]
 py-modules = [
     "advanced_copy",
+    "backup_compare",
     "backup_lock",
     "backup_stats",
     "constants",
@@ -29,7 +31,9 @@ py-modules = [
     "copy_worker",
     "copy_worker_core",
     "copy_worker_gui",
+    "copy_worker_local",
     "copy_worker_smb",
+    "copy_worker_ssh",
     "dialog_base",
     "disk_analyzer",
     "dotfiles_manager",
