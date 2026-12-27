@@ -280,8 +280,8 @@ def list_directory(path: str) -> list[tuple[str, bool]]:
         from copy_worker_smb import _SmbClient, _get_smb_credentials, _smb_entries, _smb_output_problem
         host, share, rpath = _parse_smb(path)
         user, pw = _get_smb_credentials()
-        proc, out, err = _SmbClient(host, share, user, pw).ls_dir(rpath)
-        if proc is None or proc.returncode != 0:
+        returncode, out, err = _SmbClient(host, share, user, pw).ls_dir(rpath)
+        if returncode != 0:
             raise OSError(err.strip() or _smb_output_problem(out, err) or "SMB")
         entries = [(name, is_dir) for _cur, name, is_dir, _size, _ts in _smb_entries(out)]
         problem = _smb_output_problem(out, err)
@@ -341,22 +341,6 @@ def open_in_file_manager(path: str) -> tuple[bool, str]:
     return True, ""
 
 
-_OPENSSH_VER_RE = re.compile(r"OpenSSH_(\d+)\.(\d+)")
-
-
-@lru_cache(maxsize=1)
-def _ssh_supports_accept_new() -> bool:
-    try:
-        r = subprocess.run(["ssh", "-V"], capture_output=True, text=True, stdin=subprocess.DEVNULL,
-                           timeout=5, check=False, env=frozen_safe_env())
-    except (OSError, subprocess.SubprocessError):
-        return True
-    m = _OPENSSH_VER_RE.search((r.stderr or "") + (r.stdout or ""))
-    if not m:
-        return True
-    return (int(m.group(1)), int(m.group(2))) >= (7, 6)
-
-
 _SSH_UNSAFE_PATH_RE = re.compile(r"[\s'\"\\]")
 
 
@@ -370,9 +354,8 @@ def _ssh_mux_opts() -> str:
 
 
 def _rsync_ssh_opts(port: "str | None" = None) -> str:
-    strict = "-o StrictHostKeyChecking=accept-new " if _ssh_supports_accept_new() else ""
     port_opt = f"-p {port} " if port else ""
-    return (f"ssh {port_opt}{strict}{_ssh_mux_opts()}"
+    return (f"ssh {port_opt}-o StrictHostKeyChecking=accept-new {_ssh_mux_opts()}"
             "-o ConnectTimeout=15 -o ServerAliveInterval=10 -o ServerAliveCountMax=3 "
             "-o BatchMode=yes -o Compression=no")
 
@@ -427,20 +410,22 @@ _RSYNC_SIDECAR_FILTERS = (
 def build_rsync_cmd(src: str, dst: str, *, delete: bool = False, exclude: list[str] | None = None,
                     dry_run: bool = False, drop_sidecars: bool = False,
                     link_dests: list[str] | None = None,
-                    preserve_attrs: bool = True) -> list[str]:
+                    preserve_attrs: bool = True,
+                    protect: list[str] | None = None) -> list[str]:
     info = "progress2,del" if delete else "progress2"
     src, src_port = _rsync_remote_spec(src)
     dst, dst_port = _rsync_remote_spec(dst)
     cmd = [
         "rsync", "-azHS8", "--numeric-ids",
         f"--skip-compress={_RSYNC_SKIP_COMPRESS}",
-        "--partial", "--partial-dir=.rsync-partial",
+        "--partial-dir=.rsync-partial",
         f"--info={info}", "-e", _rsync_ssh_opts(src_port or dst_port),
     ]
     if _remote_spec_needs_protect(src) or _remote_spec_needs_protect(dst):
         cmd.append("--protect-args")
     if delete:
         cmd.append("--delete")
+        cmd += [f"--filter=P {pattern}" for pattern in (protect or [])]
     elif drop_sidecars:
         cmd += _RSYNC_SIDECAR_FILTERS
     if dry_run:

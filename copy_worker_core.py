@@ -1,7 +1,6 @@
 import concurrent.futures
 import contextlib
 import ctypes
-import errno
 import os
 import platform
 import re
@@ -16,7 +15,7 @@ from urllib.parse import urlparse
 
 from copy_progress import _FLUSH_THRESH
 from drive_utils import is_local, get_mounts
-from state import logger, frozen_safe_env, _current_umask
+from state import logger, _current_umask
 from translations import tr
 from translations_backup import register_backup_translations
 
@@ -27,13 +26,16 @@ register_backup_translations()
 _CHUNK           = 32 * 1024 * 1024
 _IO_BUF          =  8 * 1024 * 1024
 _SMALL_FILE_MAX  =  1 * 1024 * 1024
-_WORKERS         = min(12, max(4, os.cpu_count() or 4))
+_WORKERS         = min(12, max(4, len(os.sched_getaffinity(0))))
 _SMB_WORKERS     = 10
 _SMB_TIMEOUT     = 10
 _SMB_LS_INDEX_TIMEOUT = 120
 _SMB_FILE_SECS   = 3
 _SMB_MIN_BYTES_PER_SEC = 512 * 1024
 _SMB_CHUNK       = 1_000
+_SMB_BATCH_FILES = 250
+_SMB_BATCH_BYTES = 256 * 1024 * 1024
+_SMB_MAX_LINE    = 8_000
 _SCAN_EMIT_SECS  = 0.5
 _SCAN_PIPE_BATCH = 128
 _LOCAL_BATCH     = 256
@@ -71,58 +73,13 @@ _SKIP_GLOBS: tuple[str, ...] = (
 )
 
 
-def _glob_to_regex(pattern: str) -> str:
-    out: list[str] = []
-    for ch in pattern:
-        if ch == "*":
-            out.append(".*")
-        elif ch == "?":
-            out.append(".")
-        else:
-            out.append(re.escape(ch))
-    return "".join(out)
+_SKIP_EXACT = frozenset(g.lower() for g in _SKIP_GLOBS if not g.startswith("*"))
+_SKIP_SUFFIXES = tuple(g[1:].lower() for g in _SKIP_GLOBS if g.startswith("*"))
 
 
-def _build_skip_matcher(globs: tuple[str, ...]):
-    exact: set[str] = set()
-    prefixes: list[str] = []
-    suffixes: list[str] = []
-    complex_globs: list[str] = []
-    for g in globs:
-        low = g.lower()
-        body = low.strip("*")
-        if "?" in low or "*" in body or not body or (low.startswith("*") and low.endswith("*")):
-            complex_globs.append(g)
-        elif low.startswith("*"):
-            suffixes.append(body)
-        elif low.endswith("*"):
-            prefixes.append(body)
-        else:
-            exact.add(low)
-
-    compiled_regex = (
-        re.compile("|".join(f"^{_glob_to_regex(g)}\\Z" for g in complex_globs), re.I | re.S)
-        if complex_globs else None
-    )
-    prefix_t = tuple(prefixes)
-    suffix_t = tuple(suffixes)
-
-    def matcher(name: str) -> bool:
-        _low = name.lower()
-        if _low in exact:
-            return True
-        if prefix_t and _low.startswith(prefix_t):
-            return True
-        if suffix_t and _low.endswith(suffix_t):
-            return True
-        if compiled_regex is None:
-            return False
-        return compiled_regex.match(name) is not None
-
-    return matcher
-
-
-_should_skip = _build_skip_matcher(_SKIP_GLOBS)
+def _should_skip(name: str) -> bool:
+    low = name.lower()
+    return low in _SKIP_EXACT or low.endswith(_SKIP_SUFFIXES)
 
 
 def _is_tmp_name(name: str) -> bool:
@@ -172,7 +129,11 @@ _SMB_DOWN_RE = re.compile(
     re.I,
 )
 
-_NOTIFY_SEND: str | None = shutil.which("notify-send")
+_libc = ctypes.CDLL(None, use_errno=True)
+_libc.statfs.argtypes = [ctypes.c_char_p, ctypes.c_void_p]
+_libc.statfs.restype = ctypes.c_int
+_libc.syncfs.argtypes = [ctypes.c_int]
+_libc.syncfs.restype = ctypes.c_int
 
 
 _BACKGROUND_NICE = 10
@@ -187,7 +148,7 @@ _IOPRIO_SET_NR: dict[str, int] = {
 
 def lower_priority() -> None:
     tid = threading.get_native_id()
-    with contextlib.suppress(OSError, AttributeError):
+    with contextlib.suppress(OSError):
         current = os.getpriority(os.PRIO_PROCESS, tid)
         if current < _BACKGROUND_NICE:
             os.setpriority(os.PRIO_PROCESS, tid, _BACKGROUND_NICE)
@@ -195,8 +156,7 @@ def lower_priority() -> None:
     if number is None:
         return
     value = (_IOPRIO_CLASS_BE << _IOPRIO_CLASS_SHIFT) | _BACKGROUND_IOPRIO_LEVEL
-    with contextlib.suppress(OSError, AttributeError):
-        ctypes.CDLL(None, use_errno=True).syscall(number, _IOPRIO_WHO_PROCESS, tid, value)
+    _libc.syscall(number, _IOPRIO_WHO_PROCESS, tid, value)
 
 
 class SleepInhibitor:
@@ -229,18 +189,29 @@ class SleepInhibitor:
 
 
 def _notify(title: str, body: str, urgency: str = "normal") -> None:
-    if not _NOTIFY_SEND:
+    from PyQt6.QtCore import QMetaType
+    from PyQt6.QtDBus import QDBus, QDBusArgument, QDBusConnection, QDBusMessage
+
+    bus = QDBusConnection.sessionBus()
+    if not bus.isConnected():
         return
-    expire_time = "0" if urgency == "critical" else "-1"
-    try:
-        proc = subprocess.Popen(
-            [_NOTIFY_SEND, f"--urgency={urgency}", f"--expire-time={expire_time}", "--app-name=Backup Helper",
-             "--icon=drive-harddisk", title, body],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, stdin=subprocess.DEVNULL,
-            start_new_session=True, env=frozen_safe_env())
-    except OSError:
-        return
-    threading.Thread(target=proc.wait, name="notify-reaper", daemon=True).start()
+    critical = urgency == "critical"
+    message = QDBusMessage.createMethodCall(
+        "org.freedesktop.Notifications", "/org/freedesktop/Notifications",
+        "org.freedesktop.Notifications", "Notify")
+    message.setArguments([
+        "Backup Helper",
+        QDBusArgument(0, QMetaType.Type.UInt.value),
+        "drive-harddisk",
+        title,
+        body,
+        QDBusArgument([], QMetaType.Type.QStringList.value),
+        {"urgency": QDBusArgument(2 if critical else 1, QMetaType.Type.UChar.value)},
+        0 if critical else -1,
+    ])
+    reply = bus.call(message, QDBus.CallMode.Block, 1000)
+    if reply.type() == QDBusMessage.MessageType.ErrorMessage:
+        logger.debug("desktop notification failed: %s", reply.errorMessage())
 
 
 def _nearest_existing(path: str) -> str:
@@ -272,21 +243,11 @@ def _check_destination_space(tasks: list[tuple]) -> list[str]:
     return warnings
 
 
-_O_NOATIME  = getattr(os, "O_NOATIME", 0)
 _PID        = os.getpid()
 _EUID       = os.geteuid()
 _TIME_CHECK_EVERY = 32
 _seen_dirs: set[str] = set()
 
-
-def _find_ram_dir() -> str | None:
-    for cand in (os.environ.get("XDG_RUNTIME_DIR", ""), f"/run/user/{os.getuid()}", "/dev/shm"):
-        if cand and os.path.isdir(cand) and os.access(cand, os.W_OK | os.X_OK):
-            return cand
-    return None
-
-
-_SHM_DIR: str | None = _find_ram_dir()
 
 _child_procs: dict[int, subprocess.Popen] = {}
 _child_procs_lock = threading.Lock()
@@ -372,22 +333,34 @@ def _scan_dir_entries(src: str, dst: str, excl: frozenset, cancel: threading.Eve
             yield False, path, dst_pre + name, st
 
 
-_hardlinks: dict[tuple[int, int], str] = {}
-_hardlink_locks: dict[tuple[int, int], threading.Lock] = {}
+_hardlinks: dict[tuple[int, int, str], str] = {}
+_hardlink_locks: dict[tuple[int, int, str], threading.Lock] = {}
 _hardlinks_lock = threading.Lock()
+_hardlink_roots: set[str] = set()
 
 
-def _hardlink_lock(key: tuple[int, int]) -> threading.Lock:
+def add_hardlink_roots(roots: Iterable[str]) -> None:
+    with _hardlinks_lock:
+        _hardlink_roots.update(root.rstrip(os.sep) for root in roots)
+
+
+def _hardlink_key(st: "os.stat_result", dst: str) -> tuple[int, int, str]:
+    with _hardlinks_lock:
+        root = max((r for r in _hardlink_roots if dst == r or dst.startswith(r + os.sep)), key=len, default="")
+    return st.st_dev, st.st_ino, root
+
+
+def _hardlink_lock(key: tuple[int, int, str]) -> threading.Lock:
     with _hardlinks_lock:
         return _hardlink_locks.setdefault(key, threading.Lock())
 
 
-def _hardlink_lookup(key: tuple[int, int]) -> str:
+def _hardlink_lookup(key: tuple[int, int, str]) -> str:
     with _hardlinks_lock:
         return _hardlinks.get(key, "")
 
 
-def _hardlink_register(key: tuple[int, int], dst: str) -> None:
+def _hardlink_register(key: tuple[int, int, str], dst: str) -> None:
     with _hardlinks_lock:
         _hardlinks.setdefault(key, dst)
 
@@ -420,6 +393,7 @@ def _reset_dir_caches() -> None:
     with _hardlinks_lock:
         _hardlinks.clear()
         _hardlink_locks.clear()
+        _hardlink_roots.clear()
     with _mtime_tol_lock:
         _mtime_tol_cache.clear()
         _src_tol_cache.clear()
@@ -527,23 +501,9 @@ def _source_tolerance_ns(src: str, dev: int) -> int:
         return _src_tol_cache.setdefault(dev, tolerance)
 
 
-@lru_cache(maxsize=1)
-def _get_statfs() -> Callable[..., int] | None:
-    try:
-        fn = ctypes.CDLL(None, use_errno=True).statfs
-        fn.argtypes = [ctypes.c_char_p, ctypes.c_void_p]
-        fn.restype = ctypes.c_int
-    except (OSError, AttributeError):
-        return None
-    return fn
-
-
 def _fs_magic(path: str) -> int:
-    fn = _get_statfs()
-    if not fn:
-        return -1
     buf = ctypes.create_string_buffer(_STATFS_BUF_SIZE)
-    if fn(os.fsencode(path), buf) != 0:
+    if _libc.statfs(os.fsencode(path), buf) != 0:
         return -1
     return ctypes.c_long.from_buffer(buf).value & 0xFFFFFFFF
 
@@ -604,21 +564,9 @@ def _drop_perm_caps(dev: int, lost: int) -> None:
         _perm_caps[dev] = _perm_caps.get(dev, _CAP_ALL) & ~lost
 
 
-@lru_cache(maxsize=1)
-def _get_syncfs() -> Callable[..., int] | None:
-    try:
-        fn = ctypes.CDLL(None, use_errno=True).syncfs
-        fn.argtypes = [ctypes.c_int]
-        fn.restype = ctypes.c_int
-    except (OSError, AttributeError):
-        return None
-    return fn
-
-
 def sync_destinations(paths: Iterable[str]) -> list[tuple[str, str]]:
     failures: list[tuple[str, str]] = []
     seen_dev: set[int] = set()
-    fallback_needed = False
     for raw in paths:
         probe = _nearest_existing(raw)
         if probe and not os.path.isdir(probe):
@@ -627,29 +575,18 @@ def sync_destinations(paths: Iterable[str]) -> list[tuple[str, str]]:
             continue
         try:
             fd = os.open(probe, os.O_RDONLY | os.O_DIRECTORY)
-        except OSError:
+        except OSError as exc:
+            failures.append((probe, exc.strerror or str(exc)))
             continue
         try:
             dev = os.fstat(fd).st_dev
             if dev in seen_dev:
                 continue
             seen_dev.add(dev)
-            fn = _get_syncfs()
-            if not fn:
-                fallback_needed = True
-            elif fn(fd) != 0:
-                err = ctypes.get_errno()
-                if err in (errno.ENOSYS, errno.EINVAL, errno.EBADF, errno.EOPNOTSUPP):
-                    fallback_needed = True
-                else:
-                    failures.append((probe, os.strerror(err)))
-        except OSError:
-            pass
+            if _libc.syncfs(fd) != 0:
+                failures.append((probe, os.strerror(ctypes.get_errno())))
         finally:
             os.close(fd)
-    if fallback_needed:
-        with contextlib.suppress(OSError):
-            os.sync()
     return failures
 
 
@@ -716,6 +653,22 @@ def _scan_workers_for(paths: Iterable[str]) -> int:
     return 1
 
 
+_MOUNT_ESCAPE_RE = re.compile(rb"\\([0-7]{3})")
+
+
+def _mounts_below(table: bytes, root: str) -> list[str]:
+    prefix = os.path.join(root, "")
+    found: list[str] = []
+    for line in table.splitlines():
+        fields = line.split()
+        if len(fields) < 5:
+            continue
+        mounted = os.fsdecode(_MOUNT_ESCAPE_RE.sub(lambda m: bytes((int(m.group(1), 8),)), fields[4]))
+        if mounted == root or mounted.startswith(prefix):
+            found.append(mounted)
+    return found
+
+
 def _tmp_path(dst: str, suffix: str) -> str:
     tag = f".{_PID}.{threading.get_ident()}{suffix}"
     if len(dst) - dst.rfind("/") - 1 <= 55:
@@ -778,12 +731,7 @@ def _make_new_dir(path: str) -> "bool | None":
     return None
 
 
-_HAS_XATTR = hasattr(os, "listxattr") and hasattr(os, "setxattr") and hasattr(os, "getxattr")
-
-
 def _copy_xattrs(src: "int | str", dst: "int | str") -> None:
-    if not _HAS_XATTR:
-        return
     try:
         names = os.listxattr(src)
     except OSError:

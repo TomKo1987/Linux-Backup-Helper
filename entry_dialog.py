@@ -229,7 +229,7 @@ class AdvancedOptionsDialog(QDialog):
             tr(
                 "Before copying starts, any file or folder that exists in the destination but no longer exists in the source is <b>deleted</b> (for SSH, rsync deletes during the transfer).<br><br>"
                 "This makes the destination match the source — except for excluded items and files on the junk/cache skip-list, which are left untouched.<br><br>"
-                "<i>Only applies to Backup (never Restore) and is ignored while versioned archive folders are enabled. Supported for local-to-local paths and for pairs involving an SSH source or destination (via rsync <code>--delete</code>). Not supported whenever SMB is involved on either side (source or destination). For safety, nothing is deleted if a local source folder is missing, empty or unreadable.</i>"
+                "A <b>mounted file system</b> that exists only in the destination is never deleted. Locally, the folder containing it is kept completely and reported. For SSH, if mounts cannot be checked (for example without shell access), files are copied without deleting.<br><br><i>Only applies to Backup (never Restore) and is ignored while versioned archive folders are enabled. Supported for local-to-local paths and for pairs involving an SSH source or destination (via rsync <code>--delete</code>). Not supported whenever SMB is involved on either side (source or destination). For safety, nothing is deleted if a local source folder is missing, empty or unreadable.</i>"
             ),
         )
         lay.addWidget(self._mirror_cb)

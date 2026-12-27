@@ -1,5 +1,6 @@
 import concurrent.futures
 import contextlib
+import errno
 import os
 import re
 import stat as _stat_mod
@@ -10,8 +11,8 @@ from collections.abc import Callable, Iterator
 
 from drive_utils import is_local, is_smb, is_ssh, build_rsync_cmd
 from state import apply_replacements, logger
-from copy_worker_core import VERSION_INCOMPLETE_MARK, _should_skip, _run_futures
-from copy_worker_ssh import _RSYNC_DELETE_RE, _SSH_WORKERS, _run_capture, _rsync_excludes, _rsync_src_arg, _ssh_join
+from copy_worker_core import VERSION_INCOMPLETE_MARK, _mounts_below, _should_skip, _run_futures
+from copy_worker_ssh import _RSYNC_DELETE_RE, _SSH_WORKERS, _mount_protect_rules, _run_capture, _rsync_excludes, _rsync_src_arg, _ssh_join
 from copy_progress import STEP_COMPARE, STEP_DELETE, STEP_VERSIONS
 from translations import tr
 
@@ -79,6 +80,11 @@ def _make_traversable(p: str) -> None:
         os.chmod(p, _stat_mod.S_IMODE(os.lstat(p).st_mode) | 0o700)
     except OSError:
         pass
+
+
+def _holds_mount_point(path: str) -> bool:
+    with open("/proc/self/mountinfo", "rb") as table:
+        return bool(_mounts_below(table.read(), os.path.realpath(path)))
 
 
 def _count_units(paths: "list[str]", cancel: "threading.Event | None" = None) -> int:
@@ -150,6 +156,9 @@ def _rmtree_with_size(p: str, cancel: "threading.Event | None" = None,
         if tick is not None:
             tick()
         return sz
+
+    if _holds_mount_point(p):
+        raise OSError(errno.EBUSY, tr("Contains a mounted file system — not deleted"), p)
 
     total = 0
     stack: list[tuple[str, bool]] = [(p, False)]
@@ -528,7 +537,11 @@ def _preview_ssh_mirror_delete(src: str, dst: str, excl,
     s_key = norm_path(src)
     excludes_abs = abs_excludes(excl, s_key, src)
     rsync_excludes = _rsync_excludes(rsync_src, list(excludes_abs) if excludes_abs else None)
-    cmd = build_rsync_cmd(rsync_src, dst, delete=True, exclude=rsync_excludes, dry_run=True)
+    protect = _mount_protect_rules(dst, cancel)
+    if protect is None:
+        return None
+    cmd = build_rsync_cmd(rsync_src, dst, delete=True, exclude=rsync_excludes, dry_run=True,
+                          protect=protect)
     res = _run_capture(cmd, _SSH_PREVIEW_TIMEOUT_S, cancel)
     if res is None:
         logger.warning("SSH mirror delete preview failed for %r \u2192 %r (timeout, cancelled or rsync unavailable)",

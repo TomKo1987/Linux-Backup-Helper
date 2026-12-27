@@ -1535,8 +1535,8 @@ LANGUAGES: dict[str, dict[str, str]] = {
             'Es ist kein sicherer Passwortspeicher verfügbar (Backend: {b}). Installieren bzw. aktivieren Sie einen Schlüsselbunddienst wie gnome-keyring oder KWallet — das Passwort wird NICHT in eine unverschlüsselte Datei geschrieben.',
         'KWallet entries can only be removed in KWallet Manager (kwalletmanager) — saving here overwrites the existing entry.':
             'KWallet-Einträge können nur im KWallet-Manager (kwalletmanager) gelöscht werden — Speichern überschreibt hier den vorhandenen Eintrag.',
-        'SMB credentials could not be provided securely (tmpfs unavailable) — connection aborted instead of falling back to an anonymous session.':
-            'Die SMB-Zugangsdaten konnten nicht sicher bereitgestellt werden (tmpfs nicht verfügbar) — die Verbindung wurde abgebrochen, statt auf eine anonyme Sitzung auszuweichen.',
+        'SMB credentials could not be provided securely — connection aborted instead of falling back to an anonymous session.':
+            'Die SMB-Zugangsdaten konnten nicht sicher bereitgestellt werden — die Verbindung wurde abgebrochen, statt auf eine anonyme Sitzung auszuweichen.',
         'not supported for {pm}':
             'für {pm} nicht unterstützt',
         'Cannot install {name}: package management is not supported for {pm} — see message above.':
@@ -3087,8 +3087,8 @@ LANGUAGES: dict[str, dict[str, str]] = {
             "Aucun coffre-fort sécurisé n'est disponible (backend : {b}). Installez ou activez un service de trousseau tel que gnome-keyring ou KWallet — le mot de passe ne sera PAS écrit dans un fichier non chiffré.",
         'KWallet entries can only be removed in KWallet Manager (kwalletmanager) — saving here overwrites the existing entry.':
             "Les entrées KWallet ne peuvent être supprimées que dans KWallet Manager (kwalletmanager) — l'enregistrement écrase ici l'entrée existante.",
-        'SMB credentials could not be provided securely (tmpfs unavailable) — connection aborted instead of falling back to an anonymous session.':
-            "Les identifiants SMB n'ont pas pu être fournis de manière sécurisée (tmpfs indisponible) — connexion interrompue au lieu de basculer vers une session anonyme.",
+        'SMB credentials could not be provided securely — connection aborted instead of falling back to an anonymous session.':
+            "Les identifiants SMB n'ont pas pu être fournis de manière sécurisée — connexion interrompue au lieu de basculer vers une session anonyme.",
         'not supported for {pm}':
             'non pris en charge pour {pm}',
         'Cannot install {name}: package management is not supported for {pm} — see message above.':
@@ -4637,8 +4637,8 @@ LANGUAGES: dict[str, dict[str, str]] = {
             'No hay ningún almacén de contraseñas seguro disponible (backend: {b}). Instale o active un servicio de llavero como gnome-keyring o KWallet: la contraseña NO se escribirá en un archivo sin cifrar.',
         'KWallet entries can only be removed in KWallet Manager (kwalletmanager) — saving here overwrites the existing entry.':
             'Las entradas de KWallet solo se pueden eliminar en KWallet Manager (kwalletmanager): guardar aquí sobrescribe la entrada existente.',
-        'SMB credentials could not be provided securely (tmpfs unavailable) — connection aborted instead of falling back to an anonymous session.':
-            'No se pudieron proporcionar las credenciales SMB de forma segura (tmpfs no disponible): se canceló la conexión en lugar de recurrir a una sesión anónima.',
+        'SMB credentials could not be provided securely — connection aborted instead of falling back to an anonymous session.':
+            'No se pudieron proporcionar las credenciales SMB de forma segura: se canceló la conexión en lugar de recurrir a una sesión anónima.',
         'not supported for {pm}':
             'no compatible con {pm}',
         'Cannot install {name}: package management is not supported for {pm} — see message above.':

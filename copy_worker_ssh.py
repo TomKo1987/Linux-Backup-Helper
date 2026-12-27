@@ -3,17 +3,18 @@ import concurrent.futures
 import contextlib
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from functools import lru_cache, partial
+from functools import partial
 
 from copy_progress import COST_REMOTE_TASK, ProgressMeter, _EntryTracker, _Flusher
-from copy_worker_core import _SKIP_GLOBS, _KILL_GRACE_S, _child_procs, _child_procs_lock, link_dest_candidates
-from drive_utils import is_local, is_ssh, build_rsync_cmd, build_rsync_list_cmd, _SSH_USER_HOST_RE
+from copy_worker_core import _SKIP_GLOBS, _KILL_GRACE_S, _child_procs, _child_procs_lock, _mounts_below, link_dest_candidates
+from drive_utils import is_local, is_ssh, build_rsync_cmd, build_rsync_list_cmd, _rsync_remote_spec, _rsync_ssh_opts, _SSH_USER_HOST_RE
 from state import logger, frozen_safe_env
 from translations import tr
 
@@ -33,13 +34,13 @@ _RSYNC_NO_ATTRS_RE = re.compile(
 _RSYNC_LIST_TIMEOUT = 20
 _RSYNC_GLOB_CHARS = re.compile(r"([\\*?\[])")
 _LIKELY_FILE_TAIL_RE = re.compile(r"\.[A-Za-z0-9]{1,8}$")
+_SSH_TARGET_RE = re.compile(r"^((?:[^/@\s]+@)?(?:\[[^]]+]|[^/@:\s]+)):(?!:)(.*)$")
 _SSH_URL_RE = re.compile(r"^(ssh://(?:[^@/]+@)?[^/]+)(/.*)?$")
 _RSYNC_LIST_LINE_RE = re.compile(
     r"^([dl\-cbps])[rwxsStT\-]{9}\s+[\d,.]+\s+\d{4}/\d{2}/\d{2}\s+\d{2}:\d{2}:\d{2}\s(.*)$"
 )
 
 
-@lru_cache(maxsize=1)
 def rsync_available() -> bool:
     return shutil.which("rsync") is not None
 
@@ -92,15 +93,14 @@ def _rsync_ci_pattern(pattern: str) -> str:
 _RSYNC_SKIP_PATTERNS: tuple[str, ...] = tuple(_rsync_ci_pattern(g) for g in _SKIP_GLOBS)
 
 
-def _rsync_excludes(src: str, raw_excludes: "list | None") -> "list | None":
-    skip = list(_RSYNC_SKIP_PATTERNS)
-    if is_ssh(src):
-        _prefix, remote_root = _ssh_split(src)
-        base_dir = (remote_root.rstrip("/") if remote_root.endswith("/")
-                    else os.path.dirname(remote_root.rstrip("/") or remote_root))
-        return _relativize_excludes(raw_excludes, base_dir, split_fn=_ssh_split) + skip
-    base_dir = src.rstrip("/") if src.endswith("/") else os.path.dirname(src.rstrip("/") or src)
-    return _relativize_excludes(raw_excludes, base_dir) + skip
+def _rsync_excludes(src: str, raw_excludes: "list | None") -> list[str]:
+    remote = is_ssh(src)
+    root = _ssh_split(src)[1] if remote else src
+    base_dir = root.rstrip("/") if root.endswith("/") else os.path.dirname(root.rstrip("/") or root)
+    if not base_dir:
+        base_dir = os.sep if root.startswith(os.sep) else os.curdir
+    split_fn = _ssh_split if remote else None
+    return [*_relativize_excludes(raw_excludes, base_dir, split_fn=split_fn), *_RSYNC_SKIP_PATTERNS]
 
 
 def _rsync_list(spec: str, cancel: "threading.Event | None" = None) -> "list[tuple[str, str]] | None":
@@ -175,6 +175,39 @@ def _run_capture(cmd: list[str], timeout: float,
                 proc.kill()
                 proc.communicate()
                 return None
+
+
+def _receiver_mounts(dst: str, cancel: "threading.Event | None") -> "tuple[str, list[str]] | None":
+    if is_local(dst):
+        root = os.path.realpath(os.path.expanduser(dst))
+        try:
+            with open("/proc/self/mountinfo", "rb") as table:
+                return root, _mounts_below(table.read(), root)
+        except OSError as exc:
+            logger.warning("cannot read the mount table: %s", exc)
+            return None
+    spec, port = _rsync_remote_spec(dst)
+    m = _SSH_TARGET_RE.match(spec)
+    if m is None:
+        return None
+    host, path = m.group(1).replace("[", "").replace("]", ""), m.group(2)
+    path = path.removeprefix("~").lstrip("/") if path == "~" or path.startswith("~/") else path
+    script = f"realpath -mz -- {shlex.quote(path or '.')} && cat /proc/self/mountinfo"
+    res = _run_capture([*shlex.split(_rsync_ssh_opts(port)), "--", host, script], _RSYNC_LIST_TIMEOUT, cancel)
+    if res is None or res[0] != 0:
+        return None
+    root, separator, listing = res[1].partition("\0")
+    return (root, _mounts_below(os.fsencode(listing), root)) if separator else None
+
+
+def _mount_protect_rules(dst: str, cancel: "threading.Event | None" = None) -> "list[str] | None":
+    found = _receiver_mounts(dst, cancel)
+    if found is None:
+        logger.warning("could not check %r for mounted file systems", dst)
+        return None
+    root, mounts = found
+    return ["/" + "/".join(map(_rsync_escape_component, os.path.relpath(mounted, root).split(os.sep))) + "/***"
+            for mounted in mounts if mounted != root]
 
 
 @dataclass
@@ -270,10 +303,19 @@ def _copy_one_ssh_task(src: str, dst: str, title: str, excl: frozenset, *, mirro
             _track(0, 0, 1)
             return
 
+    protect = _mount_protect_rules(dst, cancel) if mirror else None
+    if mirror and protect is None:
+        if cancel.is_set():
+            return
+        mirror = False
+        flusher.push(er=[(src, tr("Mirror delete skipped: mounted file systems in the destination could not be checked — files are copied without deleting"), 0)], work=0, force=True)
+        _track(0, 0, 1)
+
     command = partial(
         build_rsync_cmd, rsync_src, dst, exclude=excludes, delete=mirror,
         drop_sidecars=not is_restore and not is_local(dst),
-        link_dests=None if is_local(src) else link_dest_candidates(dst))
+        link_dests=None if is_local(src) else link_dest_candidates(dst),
+        protect=protect)
     run = _RsyncRun(mirror_dst=dst if mirror else None)
     try:
         run.execute(command(), meter, cancel)

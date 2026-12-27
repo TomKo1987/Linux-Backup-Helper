@@ -14,11 +14,12 @@ from copy_progress import (
 )
 from copy_worker_core import (
     _CHUNK, _IO_BUF, _SCAN_EMIT_SECS, _SCAN_PIPE_BATCH, _LOCAL_BATCH, _PIPE_MAX_ENTRIES,
-    _EUID, _O_NOATIME, _TIME_CHECK_EVERY, _SMALL_FILE_MAX, _UMASK,
+    _EUID, _TIME_CHECK_EVERY, _SMALL_FILE_MAX, _UMASK,
     _MODE_MASK, _CAP_MODE, _CAP_OWNER, _perm_caps_for, _drop_perm_caps,
     _mtime_tolerance_ns, _source_tolerance_ns, _scale_params, _scan_dir_entries,
     _copy_workers_for, _scan_workers_for, _ensure_dir, _make_new_dir, _apply_dir_attrs, _copy_xattrs,
     _tmp_path, _silent_unlink, _write_all, _hardlink_lock, _hardlink_lookup, _hardlink_register,
+    _hardlink_key, add_hardlink_roots,
     link_dest_candidates, set_link_dests, drop_stale_sidecars,
 )
 from state import logger
@@ -183,10 +184,6 @@ def _copy_symlink(src: str, dst: str) -> tuple:
         return "error", str(exc), 0
 
 
-_HAS_COPY_FILE_RANGE = hasattr(os, "copy_file_range")
-_HAS_SENDFILE = hasattr(os, "sendfile")
-
-
 _CFR_FALLBACK_ERRNOS = frozenset({
     errno.ENOSYS, errno.EOPNOTSUPP, errno.ENOTSUP, errno.EXDEV, errno.EINVAL,
     errno.EBADF, errno.EOVERFLOW, errno.ENODEV, errno.ENOTTY, errno.ESPIPE, errno.EPERM,
@@ -200,8 +197,6 @@ def _copy_loop(rfd: int, wfd: int, total: int, cancel: threading.Event) -> "tupl
     last_err: OSError | None = None
     sink = stream_sink()
     try:
-        if not _HAS_COPY_FILE_RANGE:
-            raise OSError(errno.ENOSYS, "copy_file_range unavailable")
         while rem > 0:
             if cancel.is_set():
                 raise InterruptedError
@@ -226,7 +221,7 @@ def _copy_loop(rfd: int, wfd: int, total: int, cancel: threading.Event) -> "tupl
         with contextlib.suppress(OSError):
             os.lseek(rfd, 0, os.SEEK_SET)
         rem = total
-    if rem > 0 and _HAS_SENDFILE:
+    if rem > 0:
         offset = total - rem
         try:
             while rem > 0:
@@ -271,17 +266,16 @@ def _copy_loop(rfd: int, wfd: int, total: int, cancel: threading.Event) -> "tupl
 
 
 _SPARSE_SLACK = 64 * 1024
-_HAS_SEEK_DATA = hasattr(os, "SEEK_DATA") and hasattr(os, "SEEK_HOLE")
 
 
 def _is_sparse(st: "os.stat_result") -> bool:
-    return (_HAS_SEEK_DATA and st.st_size > _SPARSE_SLACK
+    return (st.st_size > _SPARSE_SLACK
             and st.st_blocks * 512 + _SPARSE_SLACK < st.st_size)
 
 
 def _copy_extents(rfd: int, wfd: int, size: int, cancel: threading.Event, sink=None) -> None:
     pos = 0
-    use_cfr = _HAS_COPY_FILE_RANGE
+    use_cfr = True
     while pos < size:
         try:
             start = os.lseek(rfd, pos, os.SEEK_DATA)
@@ -404,7 +398,7 @@ def _link_existing(first: str, dst: str, tmp: str, size: int) -> bool:
 
 
 def _relink_to_first(src: str, dst: str, src_st: "os.stat_result") -> bool:
-    key = (src_st.st_dev, src_st.st_ino)
+    key = _hardlink_key(src_st, dst)
     first = _hardlink_lookup(key)
     if not first:
         _hardlink_register(key, dst)
@@ -420,7 +414,7 @@ def _relink_to_first(src: str, dst: str, src_st: "os.stat_result") -> bool:
 
 def _copy_entry(src: str, dst: str, cancel: threading.Event, st=None) -> tuple:
     if isinstance(st, os.stat_result) and st.st_nlink > 1:
-        with _hardlink_lock((st.st_dev, st.st_ino)):
+        with _hardlink_lock(_hardlink_key(st, dst)):
             return _copy_file(src, dst, cancel, st)
     return _copy_file(src, dst, cancel, st)
 
@@ -484,16 +478,16 @@ def _copy_file(src, dst, cancel, cached_st=None):
                 return "skip", tr("Unchanged — linked to the previous version"), st.st_size
 
             if st.st_nlink > 1:
-                link_key = (st.st_dev, st.st_ino)
+                link_key = _hardlink_key(st, dst)
                 first = _hardlink_lookup(link_key)
                 if first and first != dst and _link_existing(first, dst, tmp, st.st_size):
                     success = True
                     return "ok", dst, st.st_size
 
             src_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
-            if _O_NOATIME and _EUID in (0, st.st_uid):
+            if _EUID in (0, st.st_uid):
                 try:
-                    rfd = os.open(src, src_flags | _O_NOATIME)
+                    rfd = os.open(src, src_flags | os.O_NOATIME)
                 except PermissionError:
                     rfd = os.open(src, src_flags)
             else:
@@ -723,6 +717,7 @@ def run_local_pipeline(tasks: list, flusher: _Flusher, tracker: _EntryTracker, *
                        report: "Callable[[list, str, _Flusher], None]",
                        on_plan_change: "Callable[[int, int, int], None]",
                        on_scan_done: "Callable[[], None]") -> None:
+    add_hardlink_roots(task[1] for task in tasks)
     up_to_date = tr("Up to date")
     filtered_reason = tr("Filtered: lock/cache/temporary file")
     pipe_q: queue.Queue = queue.Queue()
@@ -790,13 +785,8 @@ def run_local_pipeline(tasks: list, flusher: _Flusher, tracker: _EntryTracker, *
             pipe_room.notify_all()
 
     def _single_file_stat(path: str) -> "os.stat_result | None":
-        try:
-            if os.path.islink(path):
-                return None
-            st = os.stat(path)
-        except OSError:
-            return None
-        return st if stat.S_ISREG(st.st_mode) else None
+        st = _lstat_or_none(path)
+        return st if st is not None and stat.S_ISREG(st.st_mode) else None
 
     def _scan_loop(sbuf: "_BatchBuffer") -> None:
         local_n = 0

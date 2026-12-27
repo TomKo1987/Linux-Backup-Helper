@@ -203,7 +203,7 @@ def copy_logic_tooltip() -> str:
             "- A file is <b>copied</b> if the destination is missing, the <b>size differs</b>, or its modification time differs from the source by more than the timestamp precision of the file systems involved (in <b>either</b> direction). The comparison is exact on modern file systems such as ext4, btrfs or XFS; coarser ones (e.g. FAT with 2 seconds) get a matching tolerance.<br>"
             "- A file is <b>skipped</b> only if the size matches <b>and</b> the modification time is within that tolerance. If only the permissions (or, when running as root, the owner) differ, the content is not copied again — the metadata is updated in place and the file is counted as <b>copied</b>.<br>"
             "- <b>Symlinks</b> are <b>preserved as symlinks</b> (same behavior as <code>rsync</code>/<code>cp -a</code>): the link itself is recreated at the destination, its target is <b>not</b> followed or copied as file content. Broken (dangling) links are replicated as-is rather than causing an error.<br>"
-            "- <b>Hardlinks</b> between files copied in the same run are recreated as hardlinks.<br>"
+            "- <b>Hardlinks</b> between files copied in the same run into the same destination are recreated as hardlinks.<br>"
             "- <b>Sparse files</b> stay sparse; <b>extended attributes</b> and <b>ACLs</b> of files and folders are copied along.<br><br>"
         )
         +
@@ -216,7 +216,8 @@ def copy_logic_tooltip() -> str:
             "- SMB shares cannot store symlinks, so when uploading to SMB, symlinked files are <b>dereferenced</b> (their content is uploaded); symlinked directories are followed with loop protection to prevent infinite recursion on self-referencing links.<br>"
             "- Remote paths <b>must</b> follow the pattern: <code>'smb://host-or-ip/share/path'</code> (<code>cifs://</code> is accepted too; a port in the URL is ignored).<br>"
             "- <b>Local requirement:</b> <code>smbclient</code> must be installed on <b>this machine</b>.<br>"
-            "- <b>Remote requirement:</b> Samba must be configured on the <b>target system</b>; the default SMB port (445) must be reachable.<br><br>"
+            "- <b>Remote requirement:</b> Samba must be configured on the <b>target system</b>; the default SMB port (445) must be reachable.<br>"
+            "- <b>Broken links</b> are listed as skipped, unreadable entries as errors. Names containing a double quote, backslash or line break, and paths that are too long, cannot be transferred and are reported.<br><br>"
         )
         +
         tr(
@@ -226,7 +227,8 @@ def copy_logic_tooltip() -> str:
             "- Connections run non-interactively (<code>BatchMode</code>), so key-based authentication must already be set up.<br>"
             "- New SSH host keys are trusted automatically on first connection (<code>StrictHostKeyChecking=accept-new</code>, if the installed OpenSSH supports it); if a host's key later <b>changes</b>, the connection is refused rather than silently accepted.<br>"
             "- Mirror mode uses rsync's <code>--delete</code> flag; with confirmation enabled, deletions are always previewed first via a harmless <code>--dry-run</code> pass.<br>"
-            "- ACLs and extended attributes are transferred as well; if the destination does not support them, the transfer is retried without them.<br><br>"
+            "- ACLs and extended attributes are transferred as well; if the destination does not support them, the transfer is retried without them.<br>"
+            "- Mirror mode never deletes mounted file systems that exist only in the destination. If mounts cannot be checked (for example on a server without shell access), files are copied <b>without</b> deleting and an error is reported.<br><br>"
         )
         +
         tr(

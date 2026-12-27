@@ -2,7 +2,8 @@ import concurrent.futures
 import os
 import shutil
 import threading
-from collections.abc import Callable
+from collections import Counter
+from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING
 
 from PyQt6.QtCore import QThread, pyqtSignal
@@ -25,14 +26,14 @@ from copy_worker_core import (
     _reset_dir_caches, _parse_smb, _run_futures, set_link_dests, lower_priority, SleepInhibitor,
 )
 from copy_worker_local import run_local_pipeline, _NF_MARK
-from copy_worker_ssh import copy_ssh_tasks, rsync_available
+from copy_worker_ssh import copy_ssh_tasks
 from copy_worker_smb import (
     _get_smb_credentials,
     _SmbDir, _SmbJob, _SmbClient, _SmbScanner, _ShareProcessor
 )
 
 if TYPE_CHECKING:
-    from copy_worker_smb import _SecurePw
+    from sudo_password import SecureString
 
 
 __all__ = ["CopyWorker", "_ConfirmRequest", "_NF_MARK"]
@@ -194,9 +195,8 @@ class CopyWorker(QThread):
         if not hooks:
             return True
         ok, errors = _run_hooks(hooks, abort_on_error=abort, label=f"{entry_title}/{phase}", cancel=cancel)
-        if errors:
-            for err in errors:
-                logger.error("Hook error [%s]: %s", entry_title, err)
+        for err in errors:
+            logger.error("Hook error [%s]: %s", entry_title, err)
         return ok or not abort
 
     def _run_pre_hooks(self, tasks: list) -> list[str]:
@@ -218,30 +218,18 @@ class CopyWorker(QThread):
                 failed.append(title)
         return failed
 
-    def _run_post_hooks(self, tasks: list) -> None:
-        seen: set[str] = set()
-        for _s, _d, _t, _exc in tasks:
-            if _t and _t not in seen:
-                seen.add(_t)
-                self._run_post_hooks_for_title(_t)
-
-    def _run_post_hooks_for_title(self, title: str) -> None:
-        if not title or title in self._post_fired_titles:
-            return
-        self._post_fired_titles.add(title)
-        _, _post = self._hooks.get(title, ([], []))
-        if _post:
-            self.meter.set_step(STEP_HOOKS)
-            self._fire_hooks(title, "post", _post, abort=False)
-
-    def _run_pending_post_hooks(self) -> None:
-        pending = (self._pre_fired_titles | self._started_titles) - self._post_fired_titles
-        for title in sorted(pending):
-            self._run_post_hooks_for_title(title)
+    def _run_post_hooks(self, titles: Iterable[str]) -> None:
+        for title in titles:
+            if not title or title in self._post_fired_titles:
+                continue
+            self._post_fired_titles.add(title)
+            _, post = self._hooks.get(title, ([], []))
+            if post:
+                self.meter.set_step(STEP_HOOKS)
+                self._fire_hooks(title, "post", post, abort=False)
 
     def run(self) -> None:
         _reset_dir_caches()
-        rsync_available.cache_clear()
         lower_priority()
         inhibitor = SleepInhibitor()
         inhibitor.acquire("Backup in progress")
@@ -260,7 +248,7 @@ class CopyWorker(QThread):
             except Exception as exc:
                 logger.error("Finalizing versioned archives failed: %s", exc, exc_info=True)
             try:
-                self._run_pending_post_hooks()
+                self._run_post_hooks(sorted(self._pre_fired_titles | self._started_titles))
             except Exception as exc:
                 logger.error("Post-hooks failed: %s", exc, exc_info=True)
             finish_args = self._finish_args
@@ -366,7 +354,7 @@ class CopyWorker(QThread):
                          force=True)
 
     def _run_impl(self) -> None:
-        pw: _SecurePw | None = None
+        pw: SecureString | None = None
         meter = self.meter
         flusher = _Flusher(self.batch_update, meter)
         tracker = _EntryTracker(self.entry_status)
@@ -495,7 +483,7 @@ class CopyWorker(QThread):
                 self._sync_local_destinations(flusher)
             self._finalize_versions(flusher, tracker)
             self._sync_local_destinations(flusher)
-            self._run_post_hooks(all_tasks)
+            self._run_post_hooks(t for _s, _d, t, _x in all_tasks)
             flusher.flush()
             tracker.emit_final()
             self._emit_finished(*flusher.counts(), self._cancel.is_set())
@@ -515,7 +503,7 @@ class CopyWorker(QThread):
             if pw is not None:
                 pw.clear()
 
-    def _run_smb_pipeline(self, smb_tasks: list, user: str, pw: "_SecurePw | None",
+    def _run_smb_pipeline(self, smb_tasks: list, user: str, pw: "SecureString | None",
                           smb_tool_missing: bool, flusher: _Flusher, tracker: _EntryTracker,
                           on_found, scan_phase_done) -> None:
         if self._cancel.is_set():
@@ -542,16 +530,23 @@ class CopyWorker(QThread):
         expanded: list[_SmbJob] = []
         scan_errors: list = []
         smb_dirs: list[_SmbDir] = []
+        skipped: list[tuple[str, str, str]] = []
         if alive_tasks and not self._cancel.is_set():
             scanner = _SmbScanner(user, pw, guest, self._cancel, on_found, is_restore=self._is_restore)
             expanded, scan_errors, smb_dirs = scanner.resolve(alive_tasks)
+            skipped = scanner.skipped
         smb_errors.extend(scan_errors)
 
-        on_found(len(expanded) + len(smb_errors))
+        on_found(len(expanded) + len(smb_errors) + len(skipped))
         scan_phase_done()
 
         if self._cancel.is_set():
             return
+
+        if skipped:
+            flusher.push(sk=[(src, reason, 0) for src, reason, _title in skipped], force=True)
+            counts = Counter(title for _src, _reason, title in skipped if title)
+            tracker.batch_update({title: [0, count, 0, 0] for title, count in counts.items()})
 
         self._copy_smb_all(expanded, smb_errors, smb_dirs, user, pw, guest, flusher, tracker)
 
@@ -560,16 +555,11 @@ class CopyWorker(QThread):
         auth_failed: set[tuple[str, str]] = set()
         no_share: set[tuple[str, str]] = set()
         guest = False
-        seen: set[tuple[str, str]] = set()
-        shares: list = []
+        shares: dict[tuple[str, str], None] = {}
 
         for s, d, *_ in smb_tasks:
-            if self._cancel.is_set():
-                break
-            h, sh, _ = _parse_smb(s if is_smb(s) else d)
-            if (h, sh) not in seen:
-                seen.add((h, sh))
-                shares.append((h, sh))
+            host, share, _ = _parse_smb(s if is_smb(s) else d)
+            shares[(host, share)] = None
 
         if not shares:
             return unreachable, auth_failed, guest, no_share
@@ -621,7 +611,7 @@ class CopyWorker(QThread):
         return alive, errors
 
     def _copy_smb_all(self, smb_expanded: list, smb_errors: list, smb_dirs: "list[_SmbDir]", user: str,
-                      pw: "_SecurePw | None", guest: bool, flusher: _Flusher, tracker: _EntryTracker) -> None:
+                      pw: "SecureString | None", guest: bool, flusher: _Flusher, tracker: _EntryTracker) -> None:
         cancel = self._cancel
 
         _push_errors(flusher, tracker, smb_errors)

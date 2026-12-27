@@ -178,14 +178,14 @@ class _FitLabel(QLabel):
 
 
 class _FitButton(QPushButton):
-    def __init__(self, text: str, base_px: int = 0, height: int = 28) -> None:
+    def __init__(self, text: str) -> None:
         super().__init__(text)
         self._texts = [text]
-        self._base = base_px or font_sz()
+        self._base = font_sz()
         self._cur_px = 0
         self._style = ""
         self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
-        self.setFixedHeight(height)
+        self.setFixedHeight(28)
 
     def setStyleSheet(self, stylesheet: "str | None") -> None:
         self._style = stylesheet or ""
@@ -574,11 +574,8 @@ class _ProgressStatCard:
     def set_size(self, text: str) -> None: self.size_lbl.setText(text)
 
 
-def _make_stat_card(color: "str | None", title: str, val: str = "0", size_title: int = 0, size_val: int = 0, bold_val: bool = True,
-                    worst_val: str = "99,999") -> _ProgressStatCard:
+def _make_stat_card(color: "str | None", title: str, val: str = "0", worst_val: str = "99,999") -> _ProgressStatCard:
     t = current_theme()
-    s_title = size_title or font_sz(7)
-    s_val = size_val or font_sz(20)
 
     frame = QFrame()
     border = f"border-left:4px solid {color};" if color else ""
@@ -589,10 +586,10 @@ def _make_stat_card(color: "str | None", title: str, val: str = "0", size_title:
     inner.setContentsMargins(14, 8, 14, 8)
     inner.setSpacing(2)
 
-    title_lbl = _FitLabel(t["text_dim"], s_title, min_px=11)
+    title_lbl = _FitLabel(t["text_dim"], font_sz(2), min_px=11)
     title_lbl.setText(title)
 
-    val_lbl = _FitLabel(color or t["text"], s_val, bold=bold_val, min_px=12, align=Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignBottom,
+    val_lbl = _FitLabel(color or t["text"], font_sz(14), bold=True, min_px=12, align=Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignBottom,
                         worst=worst_val)
     val_lbl.setText(val)
 
@@ -659,10 +656,10 @@ class _SummaryWidget(QWidget):
         for i in range(4):
             stats_lay.setColumnStretch(i, 1)
 
-        self.card_copied  = _make_stat_card(t["success"], tr("\uf4bb  Copied"),  "0", font_sz(2), font_sz(14))
-        self.card_skipped = _make_stat_card(t["warning"],  tr("↷ Skipped"), "0", font_sz(2), font_sz(14))
-        self.card_deleted = _make_stat_card(t["deleted"],  tr("🗑 Deleted"), "0", font_sz(2), font_sz(14))
-        self.card_errors  = _make_stat_card(t["error"],    tr("✗ Errors"),  "0", font_sz(2), font_sz(14))
+        self.card_copied  = _make_stat_card(t["success"], tr("\uf4bb  Copied"))
+        self.card_skipped = _make_stat_card(t["warning"],  tr("↷ Skipped"))
+        self.card_deleted = _make_stat_card(t["deleted"],  tr("🗑 Deleted"))
+        self.card_errors  = _make_stat_card(t["error"],    tr("✗ Errors"))
 
         for col, card in enumerate((self.card_copied, self.card_skipped, self.card_deleted, self.card_errors)):
             stats_lay.addWidget(card.frame, 0, col)
@@ -697,15 +694,15 @@ class _SummaryWidget(QWidget):
         metrics_lay = QHBoxLayout()
         metrics_lay.setSpacing(8)
 
-        _sz_title, _sz_val = font_sz(2), font_sz(14)
+        _sz_val = font_sz(14)
         _speed_worst = max(
             (tr("{rate:.1f} MB/s", rate=999.9), tr("{rate:,.1f} files/s", rate=999.9), tr("1 file/{s:.1f}s", s=99.9), "999.9 KB/s"),
             key=lambda x: _font_metrics(_sz_val, True, True).horizontalAdvance(x))
         _eta_worst = max(("00:00:00", tr("Cancelled"), tr("Done")),
                          key=lambda x: _font_metrics(_sz_val, True, True).horizontalAdvance(x))
-        self._card_elapsed = _make_stat_card(None, tr("⏲️ Elapsed"), "--:--", size_title=_sz_title, size_val=_sz_val, worst_val="00:00:00")
-        self._card_speed   = _make_stat_card(None, tr("🚤 Speed"),   "---",   size_title=_sz_title, size_val=_sz_val, worst_val=_speed_worst)
-        self._card_eta     = _make_stat_card(None, tr("🏁 ETA"),     "--:--", size_title=_sz_title, size_val=_sz_val, worst_val=_eta_worst)
+        self._card_elapsed = _make_stat_card(None, tr("⏲️ Elapsed"), "--:--", worst_val="00:00:00")
+        self._card_speed   = _make_stat_card(None, tr("🚤 Speed"),   "---",   worst_val=_speed_worst)
+        self._card_eta     = _make_stat_card(None, tr("🏁 ETA"),     "--:--", worst_val=_eta_worst)
 
         for card in (self._card_elapsed, self._card_speed, self._card_eta):
             metrics_lay.addWidget(card.frame)
@@ -797,9 +794,12 @@ class _SummaryWidget(QWidget):
         ec[1] += skip
         ec[2] += err
         ec[3] += deleted
+        self._schedule_entry_refresh(300)
+
+    def _schedule_entry_refresh(self, delay_ms: int) -> None:
         if not self._entry_refresh_pending:
             self._entry_refresh_pending = True
-            QTimer.singleShot(300, self._deferred_refresh_entry_labels)
+            QTimer.singleShot(delay_ms, self._deferred_refresh_entry_labels)
 
     def _deferred_refresh_entry_labels(self) -> None:
         self._entry_refresh_pending = False
@@ -900,9 +900,7 @@ class _SummaryWidget(QWidget):
 
     def resizeEvent(self, a0: QResizeEvent | None) -> None:
         super().resizeEvent(a0)
-        if not self._entry_refresh_pending:
-            self._entry_refresh_pending = True
-            QTimer.singleShot(150, self._deferred_refresh_entry_labels)
+        self._schedule_entry_refresh(150)
 
 
 class _LogWidget(QWidget):
@@ -982,13 +980,11 @@ class _LogWidget(QWidget):
         nav.setSpacing(6)
 
         self._copy_vis_btn = _FitButton(tr("📋 Copy Visible"))
-        self._copy_vis_btn.setMinimumHeight(28)
         self._copy_vis_btn.setStyleSheet(style_btn)
         self._copy_vis_btn.setToolTip(tr("Copy visible entries on this page to the clipboard."))
         self._copy_vis_btn.clicked.connect(lambda: self._copy_to_clipboard(copy_all=False))
 
         self._copy_all_btn = _FitButton(tr("📋 Copy All"))
-        self._copy_all_btn.setMinimumHeight(28)
         self._copy_all_btn.setStyleSheet(style_btn)
         self._copy_all_btn.setToolTip(tr("Copy all entries to the clipboard."))
         self._copy_all_btn.clicked.connect(lambda: self._copy_to_clipboard(copy_all=True))
@@ -1321,7 +1317,7 @@ class CopyDialog(_StandardKeysMixin, QDialog):
         self.tabs.addTab(self._w_deleted, tr("🗑 Deleted (0)"))
         self.tabs.addTab(self._w_errors, tr("✗ Errors (0)"))
         self._fit_tab_bar(win_w)
-        self.tabs.currentChanged.connect(self._on_tab_changed)
+        self.tabs.currentChanged.connect(self._refresh_visible_log)
 
         self.cancel_btn = QPushButton(tr("⏹ Cancel"))
         self.cancel_btn.setFixedHeight(50)
@@ -1614,13 +1610,10 @@ class CopyDialog(_StandardKeysMixin, QDialog):
     def _has_pending(self) -> bool:
         return any(group[0] for group in self._log_groups)
 
-    def _refresh_visible_log(self) -> None:
+    def _refresh_visible_log(self, _index: int = 0) -> None:
         current = self.tabs.currentWidget()
         if isinstance(current, _LogWidget):
             current.refresh_live()
-
-    def _on_tab_changed(self, _index: int) -> None:
-        self._refresh_visible_log()
 
     def _update_ui_tick(self) -> None:
         if self._finished:

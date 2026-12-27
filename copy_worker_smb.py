@@ -2,20 +2,20 @@ import concurrent.futures
 import contextlib
 import os
 import re
+import selectors
 import stat
 import subprocess
-import tempfile
 import threading
 import time
 from dataclasses import dataclass
 from functools import partial
-from itertools import groupby
 from collections.abc import Callable, Iterable, Iterator
-from typing import ClassVar, Protocol
+from typing import TYPE_CHECKING, ClassVar
 
 from copy_worker_core import (
     _SMB_WORKERS, _SMB_TIMEOUT, _SMB_LS_INDEX_TIMEOUT, _SMB_FILE_SECS, _SMB_CHUNK, _SMB_MIN_BYTES_PER_SEC,
-    _SHM_DIR, _child_procs, _child_procs_lock, _SMB_LINE_RE, _should_skip, drop_stale_sidecars,
+    _SMB_BATCH_FILES, _SMB_BATCH_BYTES, _SMB_MAX_LINE,
+    _child_procs, _child_procs_lock, _SMB_LINE_RE, _should_skip, drop_stale_sidecars,
     _is_unreachable, _parse_smb, _q, _run_futures, _ensure_dir, _silent_unlink, _write_all,
     _parse_smb_mtime, _SMB_MTIME_TOLERANCE, _tmp_path, _SMB_STATUS_TOKEN_RE, link_dest_candidates
 )
@@ -25,24 +25,23 @@ from state import logger, frozen_safe_env
 from translations import tr
 
 
-class _SecurePw(Protocol):
-    def get(self) -> str: ...
-    def get_bytes(self) -> bytearray: ...
-    def clear(self) -> None: ...
+if TYPE_CHECKING:
+    from sudo_password import SecureString
 
 
-def _get_smb_credentials() -> tuple[str, "_SecurePw | None"]:
+def _get_smb_credentials() -> tuple[str, "SecureString | None"]:
     from samba_credentials import SambaPasswordManager
     u, pw, _ = SambaPasswordManager().get_credentials()
     return (u or ""), pw
 
 
 _SMB_DB_SUFFIXES = (".sqlite", ".sqlite3", ".db")
-_SMB_PUT_DONE_RE = re.compile(r"^putting file (?P<local>.+) as (?P<remote>\\.+) \(\s*[\d.,]+ kb/s\)")
+_SMB_PUT_DONE_RE = re.compile(r"^putting file (?P<local>.+) as (?P<remote>\\.+) \(\s*\S+ kb/s\)")
 _SMB_PROTO_RE = re.compile(
     r"protocol negotiation failed|NT_STATUS_INVALID_NETWORK_RESPONSE|NT_STATUS_NOT_SUPPORTED", re.I)
 _SMB_MKDIR_LINE_RE = re.compile(r"making remote directory|mkdir failed on directory|creating remote directory", re.I)
 _SMB_TOP_MISSING_RE = re.compile(r"^cd .*NT_STATUS_OBJECT_(?:NAME|PATH)_NOT_FOUND")
+_SMB_CD_FAIL_RE = re.compile(r"^cd \\.*NT_STATUS_[A-Z0-9_]+", re.MULTILINE)
 _SMB_MKDIR_FAIL_RE = re.compile(r"^(?P<status>NT_STATUS_[A-Z0-9_]+) making remote directory (?P<path>\\.*)$")
 
 
@@ -92,50 +91,83 @@ def _smb_output_problem(stdout: str, stderr: str) -> str:
     return ""
 
 
-def _smb_cred_file(user: str, pw: "_SecurePw") -> "tuple[str, str]":
-    if _SHM_DIR is None:
-        raise RuntimeError("/dev/shm unavailable — caller must check before calling")
-    tmp_dir = cred_path = None
+def _smb_cd_failure(stdout: str, stderr: str) -> str:
+    m = _SMB_CD_FAIL_RE.search(f"{stdout}\n{stderr}")
+    return m.group(0).strip() if m else ""
+
+
+@contextlib.contextmanager
+def _smb_auth_fd(user: str, pw: "SecureString") -> Iterator[int]:
+    fd = os.memfd_create("smb-auth", os.MFD_CLOEXEC)
     try:
-        tmp_dir = tempfile.mkdtemp(prefix="smb_", dir=_SHM_DIR)
-        cred_path = os.path.join(tmp_dir, "cred")
-        fd = os.open(cred_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        user = user.replace("\r", "").replace("\n", "")
+        if "\\" in user:
+            domain, plain_user = user.split("\\", 1)
+            _write_all(fd, f"username = {plain_user}\ndomain = {domain}\n".encode())
+        else:
+            _write_all(fd, f"username = {user}\n".encode())
+        pwd_bytes = pw.get_bytes()
+        clean = pwd_bytes.translate(None, b"\r\n")
         try:
-            user = user.replace("\r", "").replace("\n", "")
-            if "\\" in user:
-                domain, plain_user = user.split("\\", 1)
-                _write_all(fd, f"username = {plain_user}\ndomain = {domain}\n".encode())
-            else:
-                _write_all(fd, f"username = {user}\n".encode())
-            pwd_bytes = pw.get_bytes()
-            clean = pwd_bytes.translate(None, b"\r\n")
-            try:
-                _write_all(fd, b"password = ")
-                _write_all(fd, clean)
-                _write_all(fd, b"\n")
-            finally:
-                pwd_bytes[:] = bytes(len(pwd_bytes))
-                clean[:] = bytes(len(clean))
+            _write_all(fd, b"password = ")
+            _write_all(fd, clean)
+            _write_all(fd, b"\n")
         finally:
-            os.close(fd)
-    except Exception as exc:
-        logger.error("Error creating the SMB credential file: %s", exc)
-        if tmp_dir and cred_path:
-            _wipe_smb_cred(tmp_dir, cred_path)
-        raise
-    return tmp_dir, cred_path
+            pwd_bytes[:] = bytes(len(pwd_bytes))
+            clean[:] = bytes(len(clean))
+        yield fd
+    finally:
+        with contextlib.suppress(OSError):
+            os.pwrite(fd, bytes(os.fstat(fd).st_size), 0)
+        os.close(fd)
 
 
-def _wipe_smb_cred(tmp_dir: str, path: str) -> None:
-    with contextlib.suppress(OSError):
-        fd = os.open(path, os.O_WRONLY)
-        try:
-            os.write(fd, b"\x00" * os.fstat(fd).st_size)
-        finally:
-            os.close(fd)
-    _silent_unlink(path)
-    with contextlib.suppress(OSError):
-        os.rmdir(tmp_dir)
+def _smb_size(text: str) -> int:
+    return len(text.encode("utf-8", "surrogateescape"))
+
+
+def _smb_batches(jobs: "list[_SmbJob]", *, is_get: bool) -> "Iterator[list[_SmbJob]]":
+    batch: list[_SmbJob] = []
+    size = 0
+    for job in sorted(jobs, key=lambda x: x.remote_path):
+        file_size = max(job.remote_size if is_get else job.local_size, 0)
+        if batch and (len(batch) >= _SMB_BATCH_FILES or size + file_size > _SMB_BATCH_BYTES):
+            yield batch
+            batch, size = [], 0
+        batch.append(job)
+        size += file_size
+    if batch:
+        yield batch
+
+
+def _communicate_idle(proc: subprocess.Popen, data: bytes, idle_timeout: int) -> tuple[bytes, bytes]:
+    stdin, stdout, stderr = proc.stdin, proc.stdout, proc.stderr
+    if stdin is None or stdout is None or stderr is None:
+        raise ValueError("stdin, stdout and stderr must be pipes")
+    with contextlib.suppress(BrokenPipeError):
+        stdin.write(data)
+    with contextlib.suppress(BrokenPipeError):
+        stdin.close()
+    chunks: dict = {stdout: [], stderr: []}
+    try:
+        with selectors.DefaultSelector() as selector:
+            for stream in chunks:
+                selector.register(stream, selectors.EVENT_READ)
+            while selector.get_map():
+                events = selector.select(idle_timeout)
+                if not events:
+                    raise subprocess.TimeoutExpired(proc.args, idle_timeout)
+                for key, _mask in events:
+                    chunk = os.read(key.fd, 65536)
+                    if chunk:
+                        chunks[key.fileobj].append(chunk)
+                    else:
+                        selector.unregister(key.fileobj)
+        proc.wait(timeout=idle_timeout)
+    finally:
+        for stream in chunks:
+            stream.close()
+    return b"".join(chunks[stdout]), b"".join(chunks[stderr])
 
 
 def _smb_path_excluded(full_url: str, excludes: frozenset) -> bool:
@@ -199,14 +231,8 @@ class _SmbJob:
 
 
 def _build_smb_get_cmds(jobs: list[_SmbJob]) -> str:
-    lines = []
-
-    def _key(x):
-        return os.path.dirname(x.remote_path)
-
-    for rdir, group in groupby(sorted(jobs, key=_key), key=_key):
-        lines.append(f'cd "/{_q(str(rdir))}"' if rdir else 'cd "/"')
-        lines.extend(f'get "{_q(os.path.basename(j.remote_path))}" "{_q(j.tmp_path or j.dst_path)}"' for j in group)
+    lines = [f'get "{_q(j.remote_path)}" "{_q(j.tmp_path or j.dst_path)}"'
+             for j in sorted(jobs, key=lambda x: x.remote_path)]
     lines.append("exit\n")
     return "\n".join(lines)
 
@@ -246,17 +272,8 @@ def _smb_mkdir_failures(stdout: str, stderr: str) -> "tuple[dict[str, str], bool
 
 def _build_smb_put_cmds(jobs: list[_SmbJob]) -> str:
     cmds = _mkdir_lines({os.path.dirname(j.remote_path).replace("\\", "/").strip("/") for j in jobs})
-    curr_l, curr_r = None, None
-    for j in sorted(jobs, key=lambda x: (os.path.dirname(x.remote_path), x.src_url)):
-        local_dir = os.path.dirname(j.src_url)
-        r_dir = os.path.dirname(j.remote_path).replace("\\", "/").strip("/")
-        if local_dir != curr_l:
-            cmds.append(f'lcd "{_q(local_dir)}"')
-            curr_l = local_dir
-        if r_dir != curr_r:
-            cmds.append(f'cd "/{_q(r_dir)}"' if r_dir else 'cd "/"')
-            curr_r = r_dir
-        cmds.append(f'put "{_q(os.path.basename(j.src_url))}" "{_q(os.path.basename(j.remote_path))}"')
+    cmds.extend(f'put "{_q(os.path.abspath(j.src_url))}" "{_q(j.remote_path)}"'
+                for j in sorted(jobs, key=lambda x: x.remote_path))
     cmds.append("exit\n")
     return "\n".join(cmds)
 
@@ -266,7 +283,7 @@ class _SmbClient:
     _relaxed_shares: ClassVar[set[tuple[str, str]]] = set()
     _relaxed_shares_lock = threading.Lock()
 
-    def __init__(self, host: str, share: str, user: str, pw: "_SecurePw | None", guest: bool = False) -> None:
+    def __init__(self, host: str, share: str, user: str, pw: "SecureString | None", guest: bool = False) -> None:
         self.host   = host
         self.share  = share
         self._user  = user
@@ -277,97 +294,88 @@ class _SmbClient:
         if guest:
             self._base.append("-N")
 
-    def _spawn(self, argv: list[str], input_data: str, timeout: int, wipe_fn=None,
-               cancel: "threading.Event | None" = None) -> "tuple[subprocess.Popen | None, str, str]":
+    def _spawn(self, argv: list[str], input_data: str, timeout: int, cancel: "threading.Event | None" = None,
+               pass_fds: tuple[int, ...] = (), *, idle: bool = False) -> "tuple[int | None, str, str]":
         tid = threading.get_ident()
         env = frozen_safe_env({"LC_ALL": "C.UTF-8", "LANG": "C.UTF-8", "LANGUAGE": "C"})
         try:
             proc = subprocess.Popen(argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                    text=True, encoding="utf-8", errors="replace", env=env)
+                                    env=env, pass_fds=pass_fds)
             with _child_procs_lock:
                 _child_procs[tid] = proc
             if cancel is not None and cancel.is_set():
-                with contextlib.suppress(OSError):
-                    proc.kill()
+                proc.kill()
             try:
-                out, err = proc.communicate(input=input_data, timeout=timeout)
-                return proc, out, err
+                data = input_data.encode("utf-8", "surrogateescape")
+                out, err = (_communicate_idle(proc, data, timeout) if idle
+                            else proc.communicate(input=data, timeout=timeout))
             except subprocess.TimeoutExpired:
                 proc.kill()
-                proc.communicate()
+                proc.wait()
                 logger.warning("SMB timeout after %ds (//%s/%s)", timeout, self.host, self.share)
                 return None, "", "timeout"
-        except Exception as exc:
+            return proc.returncode, out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
             logger.error("SMB run error: %s", exc)
             return None, "", str(exc)
         finally:
             with _child_procs_lock:
                 _child_procs.pop(tid, None)
-            if wipe_fn is not None:
-                wipe_fn()
 
-    def _argv_with_creds(self, relaxed_protocol: bool = False) -> "tuple[list[str] | None, str | None, str | None]":
-        base_argv = self._base if relaxed_protocol else [*self._base, "-m", "SMB3"]
+    def _attempt(self, input_data: str, timeout: int, cancel: "threading.Event | None",
+                 relaxed: bool, *, idle: bool = False) -> "tuple[int | None, str, str]":
+        argv = self._base if relaxed else [*self._base, "-m", "SMB3"]
         if self._guest:
-            return list(base_argv), None, None
+            return self._spawn(argv, input_data, timeout, cancel, idle=idle)
         if not self._pw:
             if self._user:
                 logger.warning("SMB //%s/%s: user '%s' set but no password available, falling back to guest.",
                                self.host, self.share, self._user)
-            return [*base_argv, "-N"], None, None
-        if _SHM_DIR is None:
-            logger.error("SMB //%s/%s: /dev/shm not available — refusing to fall back to guest.",
-                         self.host, self.share)
-            return None, None, None
+            return self._spawn([*argv, "-N"], input_data, timeout, cancel, idle=idle)
         try:
-            tmp_dir, cred_path = _smb_cred_file(self._user, self._pw)
-        except (OSError, RuntimeError) as exc:
+            with _smb_auth_fd(self._user, self._pw) as fd:
+                return self._spawn([*argv, "-A", f"/proc/self/fd/{fd}"], input_data, timeout, cancel, (fd,), idle=idle)
+        except OSError as exc:
             logger.error("SMB //%s/%s: secure credential file failed (%s) — refusing guest fallback.",
                          self.host, self.share, exc)
-            return None, None, None
-        return [*base_argv, "-A", cred_path], tmp_dir, cred_path
+            return None, "", tr("SMB credentials could not be provided securely — "
+                                "connection aborted instead of falling back to an anonymous session.")
 
     def _run_with_creds(self, input_data: str, timeout: int,
-                        cancel: "threading.Event | None" = None) -> "tuple[subprocess.Popen | None, str, str]":
+                        cancel: "threading.Event | None" = None, *,
+                        idle: bool = False) -> "tuple[int | None, str, str]":
+        if any(_smb_size(line) > _SMB_MAX_LINE for line in input_data.split("\n")):
+            return 1, "", tr("Skipped: path is too long for smbclient")
         share_key = (self.host, self.share)
         with self._relaxed_shares_lock:
-            force_relaxed = share_key in self._relaxed_shares
+            relaxed = share_key in self._relaxed_shares
 
-        argv, tmp_dir, cred_path = self._argv_with_creds(relaxed_protocol=force_relaxed)
-        if argv is None:
-            return None, "", tr("SMB credentials could not be provided securely (tmpfs unavailable) — "
-                                "connection aborted instead of falling back to an anonymous session.")
-        wipe_fn = partial(_wipe_smb_cred, tmp_dir, cred_path) if tmp_dir and cred_path else None
+        rc, out, err = self._attempt(input_data, timeout, cancel, relaxed, idle=idle)
+        if rc == 0 or relaxed or err == "timeout" or (cancel is not None and cancel.is_set()):
+            return rc, out, err
+        report = f"{out}\n{err}"
+        if not (_is_unreachable(report) or _SMB_PROTO_RE.search(report)):
+            return rc, out, err
 
-        proc, out, err = self._spawn(argv, input_data, timeout, wipe_fn=wipe_fn, cancel=cancel)
-
-        failed = proc is None or proc.returncode != 0
-        if (failed and not force_relaxed and err != "timeout" and (cancel is None or not cancel.is_set())
-                and (_is_unreachable(err) or _SMB_PROTO_RE.search(err))):
-
-            argv2, tmp_dir2, cred_path2 = self._argv_with_creds(relaxed_protocol=True)
-            if argv2 is None:
-                return proc, out, err
-            wipe_fn2 = partial(_wipe_smb_cred, tmp_dir2, cred_path2) if tmp_dir2 and cred_path2 else None
-            proc2, out2, err2 = self._spawn(argv2, input_data, timeout, wipe_fn=wipe_fn2, cancel=cancel)
-            if proc2 is not None and proc2.returncode == 0:
-                logger.info("SMB //%s/%s: SMB3 negotiation failed, succeeded via protocol auto-negotiation",
-                            self.host, self.share)
-                with self._relaxed_shares_lock:
-                    self._relaxed_shares.add(share_key)
-                proc, out, err = proc2, out2, err2
-
-        return proc, out, err
+        rc2, out2, err2 = self._attempt(input_data, timeout, cancel, True, idle=idle)
+        if rc2 != 0:
+            return rc, out, err
+        logger.info("SMB //%s/%s: SMB3 negotiation failed, succeeded via protocol auto-negotiation",
+                    self.host, self.share)
+        with self._relaxed_shares_lock:
+            self._relaxed_shares.add(share_key)
+        return rc2, out2, err2
 
     def run_ex(self, cmds: str, timeout: int,
                cancel: "threading.Event | None" = None) -> tuple[bool, str, str]:
-        proc, out, err = self._run_with_creds(cmds, timeout, cancel=cancel)
-        if proc is None:
+        rc, out, err = self._run_with_creds(cmds, timeout, cancel=cancel)
+        if rc is None:
             return False, err, ""
-        if proc.returncode != 0:
-            return False, (err.strip() or _smb_output_problem(out, err) or f"exit {proc.returncode}"), out
         problem = _smb_output_problem(out, err)
-        return (False, problem, out) if problem else (True, "", out)
+        report = f"{out}\n{err}"
+        if rc != 0:
+            return False, (problem or err.strip() or f"exit {rc}"), report
+        return (False, problem, report) if problem else (True, "", report)
 
     def run(self, cmds: str, timeout: int, cancel: "threading.Event | None" = None) -> tuple[bool, str]:
         ok, err, _out = self.run_ex(cmds, timeout, cancel)
@@ -376,19 +384,20 @@ class _SmbClient:
     def ls_index_ex(self, base: str, cancel: "threading.Event | None" = None) -> "tuple[dict[str, tuple[int, int]] | None, str]":
         base = base.replace("\\", "/").rstrip("/")
         cmd = (f'recurse on\nprompt off\ncd "{_q(base)}"\nls\n' if base else "recurse on\nprompt off\nls\n")
-        proc, stdout, stderr = self._run_with_creds(cmd, _SMB_LS_INDEX_TIMEOUT, cancel=cancel)
-        if proc is None:
+        rc, stdout, stderr = self._run_with_creds(cmd, _SMB_LS_INDEX_TIMEOUT, cancel=cancel, idle=True)
+        if rc is None:
             if stderr == "timeout":
                 logger.warning("SMB //%s/%s: listing of %r timed out after %ds - not treated as unreachable",
                                self.host, self.share, base, _SMB_LS_INDEX_TIMEOUT)
                 return {}, tr("Directory listing timed out after {s} s", s=_SMB_LS_INDEX_TIMEOUT)
             return None, stderr
-        if proc.returncode != 0 and _is_unreachable(stderr):
-            return None, stderr
-        if proc.returncode != 0:
-            problem = (stderr.strip() or _smb_output_problem(stdout, stderr) or f"exit {proc.returncode}")
-        else:
-            problem = _smb_output_problem(stdout, stderr)
+        if rc != 0 and _is_unreachable(f"{stdout}\n{stderr}"):
+            return None, _smb_output_problem(stdout, stderr) or stderr
+        if base and (cd_problem := _smb_cd_failure(stdout, stderr)):
+            return {}, cd_problem
+        problem = _smb_output_problem(stdout, stderr)
+        if rc != 0:
+            problem = problem or stderr.strip() or f"exit {rc}"
         index: dict[str, tuple[int, int]] = {}
         for cur_dir, name, is_dir, size, ts_s in _smb_entries(stdout, base):
             index[f"{cur_dir}/{name}".lstrip("/")] = (-1 if is_dir else size, _parse_smb_mtime(ts_s))
@@ -398,22 +407,26 @@ class _SmbClient:
         rpath = rpath.replace("\\", "/").strip("/")
         if not rpath:
             return "dir", -1, -1
-        parent = os.path.dirname(rpath)
         name = os.path.basename(rpath)
-        cmd = f'cd "/{_q(parent)}"\nls\n' if parent else "ls\n"
-        proc, stdout, stderr = self._run_with_creds(cmd, _SMB_TIMEOUT, cancel=cancel)
-        if proc is None:
+        rc, stdout, stderr = self._run_with_creds(f'ls "{_q(rpath)}"\n', _SMB_TIMEOUT, cancel=cancel)
+        if rc is None:
             return "unreachable", -1, -1
-        if proc.returncode != 0:
-            return ("unreachable", -1, -1) if _is_unreachable(stderr) else ("missing", -1, -1)
-        for _cur, ent_name, is_dir, size, ts_s in _smb_entries(stdout):
-            if ent_name == name:
-                return ("dir", -1, -1) if is_dir else ("file", size, _parse_smb_mtime(ts_s))
-        return "missing", -1, -1
+        if rc != 0 and _is_unreachable(f"{stdout}\n{stderr}"):
+            return "unreachable", -1, -1
+        entries = list(_smb_entries(stdout))
+        match = (next((e for e in entries if e[1] == name), None)
+                 or next((e for e in entries if e[1].casefold() == name.casefold()), None))
+        if match is None:
+            return "missing", -1, -1
+        _cur, _name, is_dir, size, ts_s = match
+        return ("dir", -1, -1) if is_dir else ("file", size, _parse_smb_mtime(ts_s))
 
-    def ls_dir(self, rpath: str) -> "tuple[subprocess.Popen | None, str, str]":
+    def ls_dir(self, rpath: str) -> "tuple[int | None, str, str]":
         cmd = f'cd "/{_q(rpath)}"\nls\n' if rpath else "ls\n"
-        return self._run_with_creds(cmd, _SMB_TIMEOUT)
+        rc, stdout, stderr = self._run_with_creds(cmd, _SMB_TIMEOUT)
+        if rpath and (cd_problem := _smb_cd_failure(stdout, stderr)):
+            return rc, "", cd_problem
+        return rc, stdout, stderr
 
     def _classify_probe_error(self, err: str) -> str:
         if _is_unreachable(err):
@@ -435,7 +448,7 @@ class _SmbClient:
 
 class _SmbScanner:
 
-    def __init__(self, user: str, pw: "_SecurePw | None", guest: bool, cancel: threading.Event, progress_cb=None,
+    def __init__(self, user: str, pw: "SecureString | None", guest: bool, cancel: threading.Event, progress_cb=None,
                  *, is_restore: bool = False) -> None:
         self._is_restore  = is_restore
         self._user        = user
@@ -443,6 +456,7 @@ class _SmbScanner:
         self._guest       = guest
         self._cancel      = cancel
         self._progress_cb = progress_cb
+        self.skipped: list[tuple[str, str, str]] = []
         self._result_lock = threading.Lock()
         self._counter     = 0
         self._counter_lock = threading.Lock()
@@ -584,6 +598,7 @@ class _SmbScanner:
         lexp: list = []
         ldirs: list = []
         lerr: list = []
+        lskip: list = []
         src_prefix_len = len(src) if src.endswith(os.sep) else len(src) + 1
 
         try:
@@ -607,7 +622,12 @@ class _SmbScanner:
                             continue
                         try:
                             e_st = e.stat(follow_symlinks=True)
-                        except OSError:
+                        except FileNotFoundError:
+                            if e.is_symlink():
+                                lskip.append((e.path, tr("Broken link — SMB cannot store symbolic links"), title))
+                            continue
+                        except OSError as exc:
+                            lerr.append((e.path, str(exc), title))
                             continue
                         if stat.S_ISDIR(e_st.st_mode):
                             ino = (e_st.st_dev, e_st.st_ino)
@@ -630,7 +650,8 @@ class _SmbScanner:
             expanded.extend(lexp)
             dirs.extend(ldirs)
             errors.extend(lerr)
-        self._report(len(lexp) + len(lerr))
+            self.skipped.extend(lskip)
+        self._report(len(lexp) + len(lerr) + len(lskip))
 
 
 class _ShareProcessor:
@@ -755,7 +776,7 @@ class _ShareProcessor:
             self._record([], [], [(self._remote_url(path), err) for path in stale])
 
     def _run_batches(self, jobs: list, *, is_get: bool) -> None:
-        batches = [jobs[i: i + _SMB_CHUNK] for i in range(0, len(jobs), _SMB_CHUNK)]
+        batches = list(_smb_batches(jobs, is_get=is_get))
 
         def run_batch(batch: list) -> None:
             if self._cancel.is_set():
@@ -773,16 +794,27 @@ class _ShareProcessor:
         safe: list = []
         errors: list = []
         for j in jobs:
-            if '"' in j.remote_path or '"' in (j.dst_path if is_get else j.src_url):
-                url = f"smb://{j.host}/{j.share}/{j.remote_path}" if is_get else j.src_url
-                self._url_title[url] = (j.title, j.remote_size if is_get else max(j.local_size, 0))
-                errors.append((url, tr('Skipped: filename contains a double quote (") which smbclient cannot safely escape')))
-            elif not is_get and "\\" in j.src_url:
-                self._url_title[j.src_url] = (j.title, max(j.local_size, 0))
-                errors.append((j.src_url, tr('Skipped: filename contains a backslash (\\) which SMB cannot store')))
-            else:
+            local = j.dst_path if is_get else j.src_url
+            reason = self._unsafe_reason(j.remote_path, local)
+            if not reason:
                 safe.append(j)
+                continue
+            url = self._remote_url(j.remote_path) if is_get else j.src_url
+            self._url_title[url] = (j.title, j.remote_size if is_get else max(j.local_size, 0))
+            errors.append((url, reason))
         return safe, errors
+
+    @staticmethod
+    def _unsafe_reason(remote: str, local: str = "") -> str:
+        if '"' in remote or '"' in local:
+            return tr('Skipped: filename contains a double quote (") which smbclient cannot safely escape')
+        if "\\" in remote or "\\" in local:
+            return tr('Skipped: filename contains a backslash (\\) which SMB cannot store')
+        if any(c in text for text in (remote, local) for c in "\r\n"):
+            return tr('Skipped: filename contains a line break which smbclient cannot safely escape')
+        if _smb_size(_q(remote) + _q(local)) + 128 > _SMB_MAX_LINE:
+            return tr("Skipped: path is too long for smbclient")
+        return ""
 
     def _split_unsafe_dirs(self, dirs: "list[_SmbDir]") -> "tuple[list[_SmbDir], list]":
         safe: list[_SmbDir] = []
@@ -792,11 +824,8 @@ class _ShareProcessor:
             if d.remote_path in seen:
                 continue
             seen.add(d.remote_path)
-            if '"' in d.remote_path:
-                reason = tr('Skipped: filename contains a double quote (") which smbclient cannot safely escape')
-            elif "\\" in d.remote_path:
-                reason = tr('Skipped: filename contains a backslash (\\) which SMB cannot store')
-            else:
+            reason = self._unsafe_reason(d.remote_path)
+            if not reason:
                 safe.append(d)
                 continue
             self._url_title[d.src_path] = (d.title, 0)
@@ -898,13 +927,8 @@ class _ShareProcessor:
 
     @staticmethod
     def _batch_timeout(batch: list, *, is_get: bool) -> int:
-        count_based = len(batch) * _SMB_FILE_SECS
-        total_bytes = sum(
-            (j.remote_size if is_get else j.local_size) for j in batch
-            if (j.remote_size if is_get else j.local_size) > 0
-        )
-        size_based = int(total_bytes / _SMB_MIN_BYTES_PER_SEC) if total_bytes > 0 else 0
-        return max(_SMB_TIMEOUT, count_based, size_based)
+        total_bytes = sum(max(j.remote_size if is_get else j.local_size, 0) for j in batch)
+        return max(_SMB_TIMEOUT, len(batch) * _SMB_FILE_SECS, total_bytes // _SMB_MIN_BYTES_PER_SEC)
 
     def _transfer(self, jobs: list, *, is_get: bool) -> tuple[list, list]:
         build_fn = _build_smb_get_cmds if is_get else _build_smb_put_cmds
